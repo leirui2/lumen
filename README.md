@@ -299,6 +299,22 @@ python tools/stamp_version.py --show     # 查看
 
 拆分规则（末段≥4 位时当构建号）：`0.1.0.16 → ("0.1.0", 16)`，`0.2.0 → ("0.2.0", 0)`。
 
+### 查版本：`--version`
+
+```powershell
+Lumen.exe --version
+```
+
+```
+Lumen v0.1.0.17
+version=0.1.0.17
+platform=windows x64
+install_kind=portable
+frozen=True
+```
+
+打包成 windowed exe 时 stdout 不可见，所以同时写一份到 `%APPDATA%\Lumen\version.txt`。这是排查「装完版本号没变」最快的办法——直接看 `frozen=True` 那行的版本。
+
 > **踩过的坑（用户反馈"装完最新版仍显示 v0.1.0"）**，两个问题叠加，会造成**无限提示更新**：
 >
 > 1. **`build.yml` 从未把版本号写进源码。** 版本只用在产物**文件名**上，exe 内部的 `_version.py` 永远是 `0.1.0`。所以下载 `.16` 装完，关于对话框还是 `v0.1.0`。

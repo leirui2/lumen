@@ -119,6 +119,30 @@ def main(argv: list[str] | None = None) -> int:
 
     _install_excepthook(app)
 
+    # --version：不打窗口，直接报告版本后退出。
+    # 打包成 windowed exe 时 stdout 不可见，所以同时写一份到文件，
+    # 并在有控制台的情况下打印 —— 这是排查"版本号对不对"最可靠的手段。
+    if "--version" in argv or "-V" in argv:
+        from . import APP_VERSION_DISPLAY
+        from .core import updater
+        info = (
+            f"Lumen {APP_VERSION_DISPLAY}\n"
+            f"version={__version__}\n"
+            f"platform={updater.current_platform()} {updater.current_arch()}\n"
+            f"install_kind={updater.detect_install_kind()}\n"
+            f"frozen={bool(getattr(sys, 'frozen', False))}\n"
+        )
+        try:
+            print(info, flush=True)
+        except Exception:
+            pass
+        try:
+            from .config import config_dir
+            (config_dir() / "version.txt").write_text(info, encoding="utf-8")
+        except Exception:
+            pass
+        return 0
+
     from .ui.main_window import MainWindow
     win = MainWindow()
     win.show()
