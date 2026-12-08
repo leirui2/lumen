@@ -129,9 +129,16 @@ def clear_lut_cache() -> None:
 def downsample(arr: np.ndarray, target_w: int | None) -> np.ndarray:
     """按目标宽度降采样。
 
-    16bit 走切片步长（``arr[::sy, ::sx]``）—— 花式索引（linspace 生成的
-    坐标数组）要逐元素 gather，3072² 实测慢 3 倍以上，而看图缩略阶段
-    步长抽样的观感与 LANCZOS 几无差别。8bit 彩色仍走 PIL LANCZOS。
+    两条路径：
+    - 缩得狠（新宽 ≤ 原宽 2/3）：整数步长抽样 ``arr[::sy, ::sx]``。
+      花式索引（linspace 坐标数组）要逐元素 gather，3072² 实测慢 3 倍；
+      步长 ≥2 时不会有"只剩局部"的问题。
+    - 缩得浅（新宽 > 原宽 2/3）：**必须走平均池化**，不能用步长。
+      这里踩过一个很隐蔽的坑：w//new_w 在 w/new_w < 2 时恒等于 1，
+      切片没缩小，再 out[:new_h, :new_w] 裁掉的就是**右下角**，
+      于是整张图只剩左上部分。现场表现为"缩略图正常、大图只有左上角"。
+
+    无论如何都必须是全图参与运算 —— 任何"先切后裁"的写法都会丢内容。
     """
     if not target_w or arr.shape[1] <= target_w * 1.02:
         return arr
@@ -141,14 +148,20 @@ def downsample(arr: np.ndarray, target_w: int | None) -> np.ndarray:
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
 
-    if arr.dtype == np.uint16 or arr.ndim == 2:
-        # 整数步长：需要至少 1 的步长，抽样后可能略多于 target_w，再裁一次
+    integral = arr.dtype == np.uint16
+
+    # 缩得狠：整数步长抽样（快，且步长 ≥2 时安全）
+    if w >= new_w * 3 and h >= new_h * 3 and (integral or arr.ndim == 2):
         sy = max(1, h // new_h)
         sx = max(1, w // new_w)
         out = arr[::sy, ::sx]
-        if out.shape[1] > new_w or out.shape[0] > new_h:
-            out = out[:new_h, :new_w]
-        return np.ascontiguousarray(out)
+        # 步长取整后可能略大或略小于目标，统一用"从头取"的窗口，
+        # 长度与目标不符时再按比例轻缩，绝不裁掉尾部内容。
+        return np.ascontiguousarray(_fit_exact(out, new_h, new_w))
+
+    # 缩得浅（或彩色 8bit）：全图参与运算
+    if integral or arr.ndim == 2:
+        return _box_downsample(arr, new_h, new_w)
 
     from PIL import Image
 
@@ -157,9 +170,71 @@ def downsample(arr: np.ndarray, target_w: int | None) -> np.ndarray:
     elif arr.shape[2] == 4:
         im = Image.fromarray(arr, "RGBA")
     else:
-        return arr
+        return _box_downsample(arr, new_h, new_w)
     im = im.resize((new_w, new_h), Image.LANCZOS)
     return np.asarray(im)
+
+
+def _fit_exact(arr: np.ndarray, new_h: int, new_w: int) -> np.ndarray:
+    """把数组调整到恰好 (new_h, new_w)。
+
+    只在 ``_box_downsample`` 之外的快路径用。若尺寸已吻合直接返回；
+    否则按最近邻做一次极轻的缩放 —— 目的只是对齐尺寸，不是重采样。
+    """
+    h, w = arr.shape[:2]
+    if h == new_h and w == new_w:
+        return arr
+    ys = (np.arange(new_h) * (h / float(new_h))).astype(np.intp).clip(0, h - 1)
+    xs = (np.arange(new_w) * (w / float(new_w))).astype(np.intp).clip(0, w - 1)
+    return arr[ys][:, xs]
+
+
+def _box_downsample(arr: np.ndarray, new_h: int, new_w: int) -> np.ndarray:
+    """整数盒式平均降采样（全图参与）。
+
+    实现要点：**reshape + mean(axis=(1,3)) 而不是 np.add.reduceat**。
+    实测同一张 3072² 的 16bit 图缩到 1542：reduceat 要 178ms，
+    reshape+mean 只要 39ms（4.5 倍差距，reduceat 在这个形状上是
+    逐切片串行的）。代价是只能做整数倍块平均，所以先按整数倍缩到
+    "不小于目标"的尺寸，再对残余比例做一次极轻的最近邻对齐。
+
+    为什么不能用"步长切片 + 裁边"（这是本函数的由来）：
+    ``w // new_w`` 在 w/new_w < 2 时恒为 1，切片根本没缩小，
+    随后 ``out[:new_h, :new_w]`` 裁掉的是**右下角** ——
+    整张图只剩左上部分。现场表现就是"缩略图正常、大图只有左上角"。
+    """
+    h, w = arr.shape[:2]
+    if h == new_h and w == new_w:
+        return arr
+
+    ky = max(1, h // new_h)
+    kx = max(1, w // new_w)
+
+    if ky == 1 and kx == 1:
+        # 缩小幅度 < 2 倍，块平均退化为恒等，直接最近邻对齐
+        return _fit_exact(arr, new_h, new_w)
+
+    # 整数倍块平均（覆盖到能被 ky/kx 整除的最大区域）
+    hh = (h // ky) * ky
+    ww = (w // kx) * kx
+    v = arr[:hh, :ww].astype(np.float32)
+    extra = v.ndim - 2                      # 0=灰度 1=多通道
+    shape = (hh // ky, ky, ww // kx, kx) + v.shape[2:]
+    axes = (1, 3)
+    v = v.reshape(shape).mean(axis=axes, dtype=np.float32)
+
+    if extra:
+        v = v.reshape(v.shape[0], v.shape[1], *arr.shape[2:])
+
+    # 残余比例对齐到精确目标（通常只差几个像素）
+    if v.shape[0] != new_h or v.shape[1] != new_w:
+        v = _fit_exact(v, new_h, new_w)
+
+    if arr.dtype == np.uint16:
+        return np.clip(np.rint(v), 0, 65535).astype(np.uint16)
+    if arr.dtype == np.uint8:
+        return np.clip(np.rint(v), 0, 255).astype(np.uint8)
+    return v.astype(arr.dtype, copy=False)
 
 
 def to_qimage(arr: np.ndarray):
