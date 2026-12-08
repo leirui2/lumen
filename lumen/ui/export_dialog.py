@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+"""批量导出对话框：格式/位深/缩放/命名 + 后台线程 + 进度 + 可取消。"""
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout,
+                               QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                               QMessageBox, QPlainTextEdit, QProgressBar,
+                               QRadioButton, QSpinBox, QVBoxLayout, QWidget)
+
+from ..core.export import (FORMATS, FORMAT_LABELS, NAMING_LABELS,
+                           ON_EXISTS_LABELS, WINDOW_LABELS, ExportItemResult,
+                           ExportOptions, ExportReport, estimate_output_size,
+                           export_files)
+from ..core.registry import open_source
+
+
+class _Worker(QObject):
+    progress = Signal(int, int, str, bool)     # done, total, text, ok
+    finished = Signal(object)                  # ExportReport
+
+    def __init__(self, files: list[Path], out_dir: Path, opts: ExportOptions) -> None:
+        super().__init__()
+        self._files = files
+        self._out = out_dir
+        self._opts = opts
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:
+        def on_progress(done: int, total: int, res: ExportItemResult) -> None:
+            if res.ok:
+                txt = f"✓ {res.out.name if res.out else res.src.name}"
+                if res.message:
+                    txt += f"（{res.message}）"
+            else:
+                txt = f"✗ {res.src.name}：{res.message[:120]}"
+            self.progress.emit(done, total, txt, res.ok)
+
+        try:
+            report = export_files(self._files, self._out, self._opts,
+                                  progress=on_progress,
+                                  is_cancelled=lambda: self._cancel)
+        except Exception as exc:
+            report = ExportReport()
+            report.items.append(ExportItemResult(Path(""), None, False,
+                                                f"{type(exc).__name__}: {exc}", 0))
+        self.finished.emit(report)
+
+
+class ExportDialog(QDialog):
+    def __init__(self, files: list[Path], parent: QWidget | None = None,
+                 default_dir: Path | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("批量导出")
+        self.resize(660, 660)
+        self._files = [Path(f) for f in files]
+        self._thread: QThread | None = None
+        self._worker: _Worker | None = None
+        self._report: ExportReport | None = None
+
+        self._build()
+        self._sync_depth_choices()
+        self._update_summary()
+
+    # ---------------- 构建 ----------------
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        n = len(self._files)
+        total_bytes = 0
+        for f in self._files:
+            try:
+                total_bytes += f.stat().st_size
+            except OSError:
+                pass
+        head = QLabel(f"<b>{n}</b> 个文件，共 <b>{total_bytes / 2**20:.1f} MB</b>")
+        root.addWidget(head)
+
+        # --- 输出目录 ---
+        g_dir = QGroupBox("输出位置")
+        h = QHBoxLayout(g_dir)
+        self.ed_out = QLineEdit(str(self._guess_dir()))
+        btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Open)
+        btn.clicked.connect(self._pick_dir)
+        h.addWidget(self.ed_out, 1)
+        h.addWidget(btn)
+        root.addWidget(g_dir)
+
+        # --- 格式 ---
+        g_fmt = QGroupBox("输出格式")
+        form = QFormLayout(g_fmt)
+        self.cb_fmt = QComboBox()
+        for key, label in FORMAT_LABELS.items():
+            self.cb_fmt.addItem(label, key)
+        self.cb_fmt.currentIndexChanged.connect(self._sync_depth_choices)
+        form.addRow("格式", self.cb_fmt)
+
+        self.cb_depth = QComboBox()
+        form.addRow("位深", self.cb_depth)
+
+        self.sp_quality = QSpinBox()
+        self.sp_quality.setRange(50, 100)
+        self.sp_quality.setValue(92)
+        self.sp_quality.setSuffix(" %")
+        form.addRow("质量（有损格式）", self.sp_quality)
+        self.cb_fmt.currentIndexChanged.connect(self._sync_quality_state)
+        root.addWidget(g_fmt)
+
+        # --- 尺寸 ---
+        g_size = QGroupBox("尺寸")
+        hs = QHBoxLayout(g_size)
+        self.rb_orig = QRadioButton("原始尺寸（不缩放）")
+        self.rb_max = QRadioButton("限制长边")
+        self.sp_max = QSpinBox()
+        self.sp_max.setRange(64, 16384)
+        self.sp_max.setValue(2048)
+        self.sp_max.setSuffix(" px")
+        self.sp_max.setEnabled(False)
+        self.rb_orig.setChecked(True)
+        self.rb_orig.toggled.connect(lambda on: self.sp_max.setEnabled(not on))
+        hs.addWidget(self.rb_orig)
+        hs.addSpacing(16)
+        hs.addWidget(self.rb_max)
+        hs.addWidget(self.sp_max)
+        hs.addStretch(1)
+        root.addWidget(g_size)
+
+        # --- 命名 ---
+        g_name = QGroupBox("命名与冲突")
+        form2 = QFormLayout(g_name)
+        self.cb_naming = QComboBox()
+        for key, label in NAMING_LABELS.items():
+            self.cb_naming.addItem(label, key)
+        self.cb_naming.currentIndexChanged.connect(self._sync_naming_state)
+        form2.addRow("命名", self.cb_naming)
+
+        hpre = QHBoxLayout()
+        self.ed_prefix = QLineEdit("export")
+        self.ed_prefix.setEnabled(False)
+        self.sp_start = QSpinBox()
+        self.sp_start.setRange(0, 999999)
+        self.sp_start.setValue(1)
+        hpre.addWidget(self.ed_prefix, 1)
+        hpre.addWidget(QLabel("起始序号"))
+        hpre.addWidget(self.sp_start)
+        form2.addRow("前缀 / 序号", hpre)
+
+        self.cb_exists = QComboBox()
+        for key, label in ON_EXISTS_LABELS.items():
+            self.cb_exists.addItem(label, key)
+        form2.addRow("同名文件", self.cb_exists)
+        root.addWidget(g_name)
+
+        # --- 窗（仅 DICOM 有意义）---
+        g_win = QGroupBox("窗宽窗位（DICOM 8bit 导出时生效）")
+        hw = QHBoxLayout(g_win)
+        self.cb_window = QComboBox()
+        for key, label in WINDOW_LABELS.items():
+            self.cb_window.addItem(label, key)
+        hw.addWidget(self.cb_window, 1)
+        root.addWidget(g_win)
+        self.g_win = g_win
+
+        self.chk_frames = QCheckBox("多帧文件展开为多张（DICOM 序列）")
+        self.chk_frames.setChecked(True)
+        root.addWidget(self.chk_frames)
+
+        # --- 提示 ---
+        self.lbl_note = QLabel()
+        self.lbl_note.setWordWrap(True)
+        self.lbl_note.setObjectName("hint")
+        root.addWidget(self.lbl_note)
+
+        # --- 进度 ---
+        self.bar = QProgressBar()
+        self.bar.setVisible(False)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(500)
+        self.log.setVisible(False)
+        self.log.setMinimumHeight(150)
+        root.addWidget(self.bar)
+        root.addWidget(self.log, 1)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始导出")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("关闭")
+        self.buttons.accepted.connect(self._start)
+        self.buttons.rejected.connect(self._on_close)
+        root.addWidget(self.buttons)
+
+        self._has_dicom = any(f.suffix.lower() in (".dcm", ".dicom", ".ima") for f in self._files)
+        self.g_win.setVisible(self._has_dicom)
+
+    def _guess_dir(self) -> Path:
+        if self._files:
+            base = self._files[0].parent
+            return base / "导出"
+        return Path.home() / "导出"
+
+    # ---------------- 联动 ----------------
+    def _current_fmt(self) -> str:
+        return self.cb_fmt.currentData() or "png"
+
+    def _sync_depth_choices(self) -> None:
+        fmt = self._current_fmt()
+        depths = FORMATS[fmt][1]
+        cur = self.cb_depth.currentData()
+        self.cb_depth.blockSignals(True)
+        self.cb_depth.clear()
+        for d in depths:
+            self.cb_depth.addItem(f"{d} bit" + ("（原始位深，无损）" if d == 16 else "（屏幕所见）"), d)
+        if cur in depths:
+            self.cb_depth.setCurrentIndex(depths.index(cur))
+        else:
+            # 从 16bit 格式切到 JPEG 时落到 8bit
+            self.cb_depth.setCurrentIndex(0)
+        self.cb_depth.blockSignals(False)
+        self._sync_quality_state()
+        self._update_summary()
+
+    def _sync_quality_state(self) -> None:
+        fmt = self._current_fmt()
+        self.sp_quality.setEnabled(fmt in ("jpeg", "webp"))
+
+    def _sync_naming_state(self) -> None:
+        naming = self.cb_naming.currentData()
+        self.ed_prefix.setEnabled(naming == "prefix")
+        self.sp_start.setEnabled(naming != "original")
+
+    def _options(self) -> ExportOptions:
+        fmt = self._current_fmt()
+        depth = self.cb_depth.currentData() or 8
+        max_size = 0 if self.rb_orig.isChecked() else self.sp_max.value()
+        return ExportOptions(
+            fmt=fmt,
+            depth=int(depth),
+            quality=self.sp_quality.value(),
+            max_size=max_size,
+            naming=self.cb_naming.currentData() or "original",
+            prefix=self.ed_prefix.text().strip() or "export",
+            start=self.sp_start.value(),
+            on_exists=self.cb_exists.currentData() or "rename",
+            window_mode=self.cb_window.currentData() or "auto",
+            expand_frames=self.chk_frames.isChecked(),
+        )
+
+    def _update_summary(self) -> None:
+        opts = self._options()
+        sample = 0
+        for f in self._files[:1]:
+            try:
+                sample = f.stat().st_size
+            except OSError:
+                sample = 0
+        est_each = estimate_output_size(self._files[0], opts) if self._files else "—"
+        n = len(self._files)
+        lines = [f"每张{sample and est_each or '—'}，{n} 张合计约见下（估算）。"]
+
+        if opts.depth == 16:
+            lines.append("16bit 导出写入原始像素值，不做窗映射，逐像素无损。")
+        else:
+            lines.append("8bit 导出是屏幕所见（已套窗宽窗位），256 级灰阶。")
+        if opts.fmt == "jpeg":
+            lines.append(f"JPEG 是有损压缩：质量 {opts.quality}% 实测 PSNR "
+                         f"{'≈44dB（肉眼无差）' if opts.quality >= 92 else '≈42dB' if opts.quality >= 85 else '≈40dB'}。")
+            lines.append("若怕失真，请改选 PNG 或 TIFF。")
+        if opts.fmt in ("png", "tiff"):
+            lines.append("无损压缩，画质零损失。")
+        self.lbl_note.setText("\n".join(lines))
+
+    # ---------------- 动作 ----------------
+    def _pick_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择输出目录", self.ed_out.text())
+        if d:
+            self.ed_out.setText(d)
+
+    def _start(self) -> None:
+        out_dir = Path(self.ed_out.text().strip())
+        if not str(out_dir):
+            QMessageBox.warning(self, "缺少输出目录", "请先选择输出目录。")
+            return
+        opts = self._options()
+        try:
+            opts.validate()
+        except Exception as exc:
+            QMessageBox.warning(self, "参数不合法", str(exc))
+            return
+        # 当前显示的窗（锁定模式用）
+        from ..core.dicom import DicomSource
+        for f in self._files:
+            try:
+                s = open_source(f)
+                try:
+                    if isinstance(s, DicomSource):
+                        w = s.default_window()
+                        if w:
+                            opts.locked_window = w
+                        break
+                finally:
+                    s.close()
+            except Exception:
+                continue
+
+        self.bar.setVisible(True)
+        self.log.setVisible(True)
+        self.log.clear()
+        self.bar.setRange(0, len(self._files))
+        self.bar.setValue(0)
+        for w in (self.cb_fmt, self.cb_depth, self.cb_naming, self.cb_exists,
+                  self.cb_window, self.ed_out, self.ed_prefix, self.sp_max,
+                  self.sp_quality, self.sp_start, self.rb_orig, self.rb_max,
+                  self.chk_frames):
+            w.setEnabled(False)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("中止")
+
+        self._thread = QThread(self)
+        self._worker = _Worker(self._files, out_dir, opts)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished.connect(self._on_finished)
+        self._thread.start()
+
+    def _on_progress(self, done: int, total: int, text: str, ok: bool) -> None:
+        self.bar.setMaximum(total)
+        self.bar.setValue(done)
+        self.log.appendPlainText(text)
+
+    def _on_finished(self, report: ExportReport) -> None:
+        self._report = report
+        if self._thread:
+            self._thread.quit()
+            self._thread.wait(3000)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("再次导出")
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True)
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("关闭")
+        for w in (self.cb_fmt, self.cb_depth, self.cb_naming, self.cb_exists,
+                  self.cb_window, self.ed_out, self.ed_prefix, self.sp_max,
+                  self.sp_quality, self.sp_start, self.rb_orig, self.rb_max,
+                  self.chk_frames):
+            w.setEnabled(True)
+        self.ed_prefix.setEnabled(self.cb_naming.currentData() == "prefix")
+        self.sp_start.setEnabled(self.cb_naming.currentData() != "original")
+        self.sp_max.setEnabled(not self.rb_orig.isChecked())
+        self._sync_quality_state()
+        self.g_win.setVisible(self._has_dicom)
+
+        summary = (f"完成：成功 {report.ok_count}，失败 {report.fail_count}，"
+                   f"共写入 {report.total_bytes / 2**20:.2f} MB")
+        if report.cancelled:
+            summary = "已中止。" + summary
+        self.log.appendPlainText("\n" + summary)
+
+    def _on_close(self) -> None:
+        if self._worker and self._thread and self._thread.isRunning():
+            self._worker.cancel()
+            return
+        self.accept()
+
+    def closeEvent(self, event) -> None:
+        if self._worker and self._thread and self._thread.isRunning():
+            self._worker.cancel()
+            self._thread.quit()
+            self._thread.wait(2000)
+        super().closeEvent(event)
+
+    def report(self) -> ExportReport | None:
+        return self._report

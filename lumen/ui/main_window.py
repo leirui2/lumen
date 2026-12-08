@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+"""主窗口：把 FilePanel / ImageView / InfoPanel 串起来，负责文件流转与错误兜底。"""
+
+import html
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QPixmap
+from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
+                               QMessageBox, QSplitter, QStackedLayout, QWidget)
+
+from ..config import settings
+from ..core.convert import has_transparency, to_qimage
+from ..core.errors import DecoderUnavailable, LumenError
+from ..core.registry import ALL_EXT, open_source
+from ..core.source import ImageSource
+from .file_panel import FilePanel
+from .image_view import ImageView
+from .info_panel import InfoPanel, human_size
+from .theme import DARK_QSS
+
+FILE_FILTER = (
+    "所有支持的文件 (" + " ".join(f"*{e}" for e in sorted(ALL_EXT)) + ");;"
+    "图片 (*.jpg *.jpeg *.png *.bmp *.gif *.webp *.tif *.tiff *.ico *.svg *.heic *.avif);;"
+    "DICOM (*.dcm *.dicom *.ima);;"
+    "相机 RAW (*.cr2 *.cr3 *.nef *.arw *.raf *.orf *.rw2 *.dng *.pef);;"
+    "全部文件 (*.*)"
+)
+
+
+def _mem_mb() -> float | None:
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 2**20
+    except Exception:
+        return None
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Lumen 流明")
+        self.resize(1280, 820)
+        self.setAcceptDrops(True)
+
+        self._source: ImageSource | None = None
+        self._meta = None
+        self._decoded_w = 0
+        self._frame = 0
+        self._keepalive = None
+        self._loading = False
+        self._fullscreen = False
+        self._normal_state = None
+
+        # ---- 中央：叠一层提示文字 --------------------------------------
+        self.view = ImageView()
+        self.file_panel = FilePanel()
+        self.info_panel = InfoPanel()
+
+        self._hint = QLabel()
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setTextFormat(Qt.TextFormat.RichText)
+        self._hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._hint.setStyleSheet("background: transparent;")
+
+        center = QWidget()
+        self._stack = QStackedLayout(center)
+        self._stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        self._stack.addWidget(self.view)
+        self._stack.addWidget(self._hint)
+        center.setMinimumSize(320, 240)
+
+        self._splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter.addWidget(self.file_panel)
+        self._splitter.addWidget(center)
+        self._splitter.addWidget(self.info_panel)
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 1)
+        self._splitter.setStretchFactor(2, 0)
+        self._splitter.setSizes([230, 780, 270])
+        self._splitter.setChildrenCollapsible(False)
+        self.setCentralWidget(self._splitter)
+
+        self._build_actions()
+        self._build_toolbar()
+        self._build_menu()
+        self._build_statusbar()
+
+        self.view.scaleChanged.connect(self._on_scale)
+        self.view.doubleClicked.connect(self.toggle_fit_actual)
+        self.file_panel.currentChanged.connect(self._on_list_current)
+        self.file_panel.fileActivated.connect(self.open_path)
+
+        self._restore_geometry()
+        self._show_welcome()
+
+    # ================= 构建 UI =========================================
+    def _act(self, text: str, slot, shortcut=None, tip: str = "") -> QAction:
+        a = QAction(text, self)
+        a.triggered.connect(slot)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+        a.setToolTip(tip or text)
+        a.setStatusTip(tip or text)
+        return a
+
+    def _build_actions(self) -> None:
+        self.act_open = self._act("打开文件", self.open_file_dialog, "Ctrl+O", "打开单个文件")
+        self.act_open_dir = self._act("打开文件夹", self.open_folder_dialog, "Ctrl+Shift+O", "打开整个文件夹")
+        self.act_prev = self._act("◀ 上一张", lambda: self._step(-1), "PgUp", "上一张 (PgUp / ←)")
+        self.act_next = self._act("下一张 ▶", lambda: self._step(1), "PgDown", "下一张 (PgDown / →)")
+        self.act_fit = self._act("适应窗口", self._fit, "0", "缩放到适合窗口 (0)")
+        self.act_actual = self._act("1:1", self._actual, "1", "实际像素 (1)")
+        self.act_zin = self._act("放大", lambda: self.view.zoom_by(1.25), "Ctrl+=", "放大")
+        self.act_zout = self._act("缩小", lambda: self.view.zoom_by(1 / 1.25), "Ctrl+-", "缩小")
+        self.act_rot_l = self._act("左转 90°", lambda: self.view.rotate(-90), "R", "逆时针旋转 90°")
+        self.act_rot_r = self._act("右转 90°", lambda: self.view.rotate(90), "Shift+R", "顺时针旋转 90°")
+        self.act_reset = self._act("重置视图", lambda: self.view.reset_transform() if self.view.has_image() else None, "Ctrl+0")
+        self.act_full = self._act("全屏", self.toggle_fullscreen, "F11", "全屏 (F11)")
+        self.act_prev_frame = self._act("上一帧", lambda: self._step_frame(-1), "[", "上一帧 (多帧文件)")
+        self.act_next_frame = self._act("下一帧", lambda: self._step_frame(1), "]", "下一帧 (多帧文件)")
+        self.act_quit = self._act("退出", self.close, None, "退出 (Esc)")
+        self.act_about = self._act("关于 Lumen", self._about)
+        self.act_checker = self._act("透明棋盘格", self._toggle_checker, "Ctrl+B", "透明区域显示棋盘格")
+        self.act_checker.setCheckable(True)
+        self.act_checker.setChecked(True)
+        self.act_export = self._act("导出当前图…", lambda: self._export(scope="current"),
+                                    "Ctrl+E", "导出当前显示的这一张")
+        self.act_export_all = self._act("批量导出文件夹…", lambda: self._export(scope="folder"),
+                                        "Ctrl+Shift+E", "把当前文件夹里所有可识别文件批量导出")
+
+        # 方向键也翻页（列表未拦截时生效）
+        self.act_prev.setShortcuts([QKeySequence("PgUp"), QKeySequence("Left")])
+        self.act_next.setShortcuts([QKeySequence("PgDown"), QKeySequence("Right")])
+
+    def _build_toolbar(self) -> None:
+        tb = self.addToolBar("主工具栏")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        for a in (self.act_open, self.act_open_dir):
+            tb.addAction(a)
+        tb.addSeparator()
+        tb.addAction(self.act_export)
+        tb.addAction(self.act_export_all)
+        tb.addSeparator()
+        tb.addAction(self.act_prev)
+        tb.addAction(self.act_next)
+        tb.addSeparator()
+        tb.addAction(self.act_fit)
+        tb.addAction(self.act_actual)
+        tb.addAction(self.act_zin)
+        tb.addAction(self.act_zout)
+        tb.addSeparator()
+        tb.addAction(self.act_rot_l)
+        tb.addAction(self.act_rot_r)
+        tb.addAction(self.act_reset)
+        tb.addSeparator()
+        tb.addAction(self.act_full)
+        self._toolbar = tb
+
+    def _build_menu(self) -> None:
+        mb = self.menuBar()
+        m_file = mb.addMenu("文件(&F)")
+        m_file.addAction(self.act_open)
+        m_file.addAction(self.act_open_dir)
+        m_file.addSeparator()
+        m_file.addAction(self.act_export)
+        m_file.addAction(self.act_export_all)
+        m_file.addSeparator()
+        m_file.addAction(self.act_quit)
+        m_view = mb.addMenu("视图(&V)")
+        for a in (self.act_fit, self.act_actual, self.act_zin, self.act_zout):
+            m_view.addAction(a)
+        m_view.addSeparator()
+        for a in (self.act_rot_l, self.act_rot_r, self.act_reset):
+            m_view.addAction(a)
+        m_view.addSeparator()
+        m_view.addAction(self.act_full)
+        m_view.addAction(self.act_checker)
+        m_frame = mb.addMenu("序列(&S)")
+        m_frame.addAction(self.act_prev_frame)
+        m_frame.addAction(self.act_next_frame)
+        m_help = mb.addMenu("帮助(&H)")
+        m_help.addAction(self.act_about)
+
+    def _build_statusbar(self) -> None:
+        sb = self.statusBar()
+        self._lbl_info = QLabel("")
+        self._lbl_zoom = QLabel("—")
+        self._lbl_zoom.setMinimumWidth(64)
+        self._lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        sb.addWidget(self._lbl_info, 1)
+        sb.addPermanentWidget(self._lbl_zoom)
+
+    # ================= 文件入口 ========================================
+    def open_file_dialog(self) -> None:
+        start = str(self.file_panel.folder() or Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "打开文件", start, FILE_FILTER)
+        if path:
+            self.open_path(path)
+
+    def open_folder_dialog(self) -> None:
+        start = str(self.file_panel.folder() or Path.home())
+        d = QFileDialog.getExistingDirectory(self, "打开文件夹", start)
+        if d:
+            self.open_path(d)
+
+    def open_path(self, path) -> None:
+        p = Path(path)
+        if p.is_dir():
+            self.file_panel.set_folder(p)
+            first = None
+            for i in range(self.file_panel._list.count()):
+                item = self.file_panel._list.item(i)
+                if item:
+                    first = item.data(Qt.ItemDataRole.UserRole + 1)
+                    break
+            if first:
+                self.file_panel.select_path(first)
+                self._load_file(Path(first))
+            else:
+                self._show_welcome(f"这个文件夹里没有可识别的图像\n{p}")
+            return
+        if not p.is_file():
+            return
+        if self.file_panel.folder() != p.parent:
+            self.file_panel.set_folder(p.parent)
+        self.file_panel.select_path(p)
+        self._load_file(p)
+
+    def _on_list_current(self, path: str) -> None:
+        if not self._loading:
+            self._load_file(Path(path))
+
+    def _step(self, delta: int) -> None:
+        nxt = self.file_panel.sibling(delta)
+        if nxt is not None:
+            self.file_panel.select_path(nxt)
+            self._load_file(nxt)
+
+    def _step_frame(self, delta: int) -> None:
+        if not self._source or (self._meta and self._meta.frames <= 1):
+            return
+        frames = self._meta.frames
+        self._frame = max(0, min(frames - 1, self._frame + delta))
+        self._reload(self._target_width(), keep_fit=True)
+
+    # ================= 加载 ============================================
+    def _target_width(self) -> int:
+        """按视口需要的显示宽度。
+
+        只留 1.1 倍余量（光标缩放几下才需要真重解）。之前用 1.3，
+        3072² 的 DICOM 会以 1835 宽常驻，窗口计算量是 1400 宽的 1.7 倍，
+        而屏幕上根本看不出差别。
+        """
+        vw = self.view.viewport().width()
+        try:
+            dpr = self.devicePixelRatioF()
+        except Exception:
+            dpr = 1.0
+        want = int(max(320, vw * dpr * 1.1))
+        return int(min(want, settings().display_max_width))
+
+    def _load_file(self, path: Path) -> None:
+        if self._loading:
+            return
+        self._loading = True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        t0 = time.perf_counter()
+        try:
+            self._close_source()
+            src = open_source(path)
+            self._source = src
+            self._meta = src.meta
+            self._frame = 0
+            arr = src.render(0, self._target_width())
+            dt = (time.perf_counter() - t0) * 1000
+            self._apply_array(arr)
+            self.info_panel.set_meta(src.meta, dt)
+            self._update_title()
+            self._hide_hint()
+            self._update_status()
+        except DecoderUnavailable as exc:
+            self._show_error(path, str(exc), kind="缺依赖")
+        except LumenError as exc:
+            self._show_error(path, str(exc))
+        except Exception as exc:  # 兜底：任何解码异常都不许炸窗口
+            self._show_error(path, f"{type(exc).__name__}: {exc}")
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._loading = False
+
+    def _apply_array(self, arr) -> None:
+        qimg, keep = to_qimage(arr)
+        pm = QPixmap.fromImage(qimg)
+        self._keepalive = keep
+        self.view.set_pixmap(pm, keep_fit=True, has_alpha=has_transparency(arr))
+        self._decoded_w = int(arr.shape[1])
+
+    def _reload(self, target_w: int | None, keep_fit: bool = True) -> None:
+        if not self._source:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        t0 = time.perf_counter()
+        try:
+            arr = self._source.render(self._frame, target_w)
+            dt = (time.perf_counter() - t0) * 1000
+            qimg, keep = to_qimage(arr)
+            pm = QPixmap.fromImage(qimg)
+            self._keepalive = keep
+            self.view.set_pixmap(pm, keep_fit=keep_fit, has_alpha=has_transparency(arr))
+            self._decoded_w = int(arr.shape[1])
+            if self._meta:
+                self.info_panel.set_meta(self._meta, dt)
+            self._update_status()
+        except Exception as exc:
+            self._show_error(self._source.path, f"{type(exc).__name__}: {exc}")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _close_source(self) -> None:
+        if self._source:
+            try:
+                self._source.close()
+            except Exception:
+                pass
+        self._source = None
+
+    # ================= 视图动作 ========================================
+    def _fit(self) -> None:
+        if not self.view.has_image():
+            return
+        # 从 1:1 退回适应窗口时，把全分辨率解码结果换成降采样版，
+        # 否则 27Mpx 图的 100MB 纹理会一直挂在 QPixmap 里。
+        if self._meta and self._decoded_w > self._target_width() * 1.15:
+            self._reload(self._target_width(), keep_fit=True)
+            return
+        self.view.fit_to_window()
+
+    def _actual(self) -> None:
+        if not self.view.has_image():
+            return
+        if self._meta and self._decoded_w < self._meta.width * 0.95:
+            self._reload(None, keep_fit=False)   # 1:1 需要全分辨率
+        self.view.actual_size()
+
+    def toggle_fit_actual(self) -> None:
+        if not self.view.has_image():
+            return
+        if self.view.is_fit_mode() or self.view.transform().m11() < 0.98:
+            self._actual()
+        else:
+            self._fit()
+
+    def toggle_fullscreen(self) -> None:
+        if self._fullscreen:
+            self._restore_chrome()
+            self.showNormal()
+            if self._normal_state is not None:
+                self.setWindowState(self._normal_state)
+            self._fullscreen = False
+        else:
+            self._normal_state = self.windowState()
+            self._hide_chrome()
+            self.showFullScreen()
+            self._fullscreen = True
+        # 全屏切换是异步的：让布局先跑一轮，再按新视口重算适应缩放
+        QApplication.processEvents()
+        self.view.refit_if_fit()
+
+    def _hide_chrome(self) -> None:
+        self._toolbar.setVisible(False)
+        self.menuBar().setVisible(False)
+        self.statusBar().setVisible(False)
+        self.file_panel.setVisible(False)
+        self.info_panel.setVisible(False)
+
+    def _restore_chrome(self) -> None:
+        self._toolbar.setVisible(True)
+        self.menuBar().setVisible(True)
+        self.statusBar().setVisible(True)
+        self.file_panel.setVisible(True)
+        self.info_panel.setVisible(True)
+
+    def _toggle_checker(self, on: bool) -> None:
+        self.view.set_checkerboard(on)
+
+    # ================= 导出 ============================================
+    def _export(self, scope: str = "current") -> None:
+        from .export_dialog import ExportDialog
+
+        if scope == "current":
+            cur = self._meta.path if self._meta else self.file_panel.current_path()
+            if not cur:
+                QMessageBox.information(self, "导出", "当前没有打开的文件。")
+                return
+            files = [cur]
+        else:
+            folder = self.file_panel.folder()
+            if not folder:
+                QMessageBox.information(self, "批量导出", "请先打开一个文件夹。")
+                return
+            files = list(self.file_panel._paths)
+            if not files:
+                QMessageBox.information(self, "批量导出", "这个文件夹里没有可识别的文件。")
+                return
+
+        dlg = ExportDialog(files, self)
+        dlg.exec()
+
+    def _on_scale(self, pct: float) -> None:
+        self._lbl_zoom.setText(f"{pct:.0f}%")
+
+    # ================= 状态 / 提示 =====================================
+    def _update_title(self) -> None:
+        if self._meta:
+            name = self._meta.path.name
+            self.setWindowTitle(f"{name} — {self._meta.describe()} — Lumen 流明")
+        else:
+            self.setWindowTitle("Lumen 流明")
+
+    def _update_status(self) -> None:
+        if not self._meta:
+            self._lbl_info.setText("")
+            return
+        m = self._meta
+        parts = [m.path.name, m.format, m.describe()]
+        if m.size_bytes:
+            parts.append(human_size(m.size_bytes))
+        if m.frames > 1:
+            parts.append(f"帧 {self._frame + 1}/{m.frames}")
+        mem = _mem_mb()
+        if mem:
+            parts.append(f"内存 {mem:.0f} MB")
+        self._lbl_info.setText("　·　".join(parts))
+
+    def _show_hint(self) -> None:
+        # StackAll 模式下 current widget 才在最上层；ImageView 的
+        # drawBackground 画满不透明底色，不切 current 就会被它盖住。
+        self._stack.setCurrentWidget(self._hint)
+        self._hint.show()
+        self._hint.raise_()
+
+    def _show_welcome(self, msg: str = "") -> None:
+        text = msg or (
+            "<div style='color:#8a9099;font-size:14px;line-height:1.8'>"
+            "<b style='font-size:22px;color:#c8ccd4'>Lumen 流明</b><br><br>"
+            "拖入文件或文件夹 · Ctrl+O 打开文件 · Ctrl+Shift+O 打开文件夹<br>"
+            "滚轮缩放 · 双击切换适应/1:1 · 方向键翻页 · F11 全屏<br><br>"
+            "<span style='color:#5f656e'>DICOM · 相机 RAW · JPEG/PNG/TIFF/WebP</span></div>"
+        )
+        self._hint.setText(text)
+        self._show_hint()
+
+    def _hide_hint(self) -> None:
+        self._hint.hide()
+        self._stack.setCurrentWidget(self.view)
+
+    def _show_error(self, path: Path, msg: str, kind: str = "无法显示") -> None:
+        self.view.clear()
+        self.info_panel.set_meta(None)
+        self._meta = None
+        self._lbl_zoom.setText("—")
+        self.setWindowTitle(f"{path.name} — Lumen 流明")
+        # 标题居中，正文/JSON 模板左对齐 —— 否则多行模板会被逐行居中，很难照抄
+        body = html.escape(msg).replace("\n", "<br>")
+        self._hint.setText(
+            f"<div style='color:#a8adb6;font-size:13px;line-height:1.7'>"
+            f"<div align='center'><b style='color:#e06c75;font-size:15px'>{kind}</b>"
+            f"<br><br><span style='color:#c8ccd4'>{html.escape(path.name)}</span></div>"
+            f"<br><div align='left' style='color:#c8ccd4'>{body}</div></div>"
+        )
+        self._show_hint()
+        self._lbl_info.setText(f"{path.name}　·　{kind}")
+
+    # ================= 窗口事件 ========================================
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            if self._fullscreen:
+                self.toggle_fullscreen()
+            else:
+                self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        urls = event.mimeData().urls()
+        if urls:
+            self.open_path(urls[0].toLocalFile())
+            event.acceptProposedAction()
+
+    def closeEvent(self, event) -> None:
+        self._close_source()
+        self._save_geometry()
+        super().closeEvent(event)
+
+    def _restore_geometry(self) -> None:
+        try:
+            s = QSettings("Lumen", "Lumen")
+            g = s.value("window/geometry")
+            if g:
+                self.restoreGeometry(g)
+            sp = s.value("window/splitter")
+            if sp:
+                self._splitter.restoreState(sp)
+        except Exception:
+            pass
+
+    def _save_geometry(self) -> None:
+        try:
+            s = QSettings("Lumen", "Lumen")
+            s.setValue("window/geometry", self.saveGeometry())
+            s.setValue("window/splitter", self._splitter.saveState())
+        except Exception:
+            pass
+
+    def _about(self) -> None:
+        from .. import __version__
+        QMessageBox.about(
+            self,
+            "关于 Lumen",
+            f"<b>Lumen 流明</b> {__version__}<br><br>"
+            "轻量看图器：DICOM / 相机 RAW / 常见位图<br>"
+            "PySide6 · 视口驱动解码 · 16bit 直通显示<br><br>"
+            "<span style='color:#888'>E:\\JAVA\\workspace\\Lumen</span>",
+        )

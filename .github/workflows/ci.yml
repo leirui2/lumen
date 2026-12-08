@@ -1,0 +1,91 @@
+name: CI
+
+# 每次推送到任何分支、以及所有 PR 都跑测试，避免坏代码进主干。
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"]      # 打 tag 由 release.yml 负责
+  pull_request:
+  workflow_dispatch:
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+        python: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: 安装依赖
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # Linux 无显示服务器，Qt 必须用 offscreen 平台跑测试
+      - name: 安装 Linux GUI 依赖
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libegl1 libgl1 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-cursor0
+
+      - name: 生成测试样本
+        shell: bash
+        run: python tools/make_samples.py
+
+      - name: 语法检查
+        shell: bash
+        run: |
+          python - <<'PY'
+          import py_compile, pathlib, sys
+          bad = []
+          for p in pathlib.Path("lumen").rglob("*.py"):
+              try:
+                  py_compile.compile(str(p), doraise=True,
+                                     cfile=str(p) + ".tmpc")
+              except Exception as e:
+                  bad.append((str(p), str(e)[:200]))
+          for p in pathlib.Path("lumen").rglob("*.tmpc"):
+              p.unlink(missing_ok=True)
+          if bad:
+              for p, e in bad:
+                  print(f"SYNTAX ERROR {p}: {e}")
+              sys.exit(1)
+          print("全部文件语法通过")
+          PY
+
+      - name: 跑测试
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/ -v --tb=short
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ruff
+      - name: Ruff
+        run: ruff check lumen/ tools/ --output-format=concise --exit-zero

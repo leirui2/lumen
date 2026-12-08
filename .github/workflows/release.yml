@@ -1,0 +1,186 @@
+name: Release
+
+# 一旦推送到 main（或手动触发），自动构建三平台安装版 + 免安装版并发布。
+#
+# 触发方式：
+#   1. 推送任意 commit 到 main —— 自动发布预发布版（版本 0.1.0.N，N=run number）
+#   2. 打 tag v0.1.0 —— 自动发布正式版，版本号取 tag
+#   3. 手动 workflow_dispatch —— 可指定版本号与是否预发布
+#
+# 版本号规则：
+#   - tag 触发：tag 名去掉 v 前缀（v0.1.0 → 0.1.0），标记为 latest 正式版
+#   - main 推送：0.1.0.<run_number>，标记为 prerelease（避免抢 latest）
+#
+# 产物（每个平台都有"免安装"版本）：
+#   Windows  Lumen-<v>-windows-x64-portable.exe   ← 免安装，双击即用
+#            Lumen-<v>-windows-x64-setup.exe      ← 安装版
+#            Lumen-<v>-windows-x64.zip            ← 免安装目录版
+#   macOS    Lumen-<v>-macos-arm64.dmg / -x64.dmg ← 安装版（拖进 Applications）
+#            Lumen-<v>-macos-*-portable.zip       ← 免安装，解压双击
+#   Linux    Lumen-<v>-linux-x64-portable         ← 免安装单文件
+#            Lumen-<v>-linux-x64.AppImage         ← 免安装，chmod +x 即用
+#            Lumen-<v>-linux-x64.deb              ← 安装版
+#            Lumen-<v>-linux-x64.tar.gz           ← 免安装目录版
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空则用 0.1.0.<run>）"
+        required: false
+        default: ""
+      prerelease:
+        description: "标记为预发布"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------- 定版本
+  version:
+    name: 确定版本号
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      is_tag: ${{ steps.v.outputs.is_tag }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=$(python3 -c "
+          import re,pathlib
+          s=pathlib.Path('lumen/_version.py').read_text(encoding='utf-8')
+          m=re.search(r'VERSION\s*=\s*[\"\x27]([^\"\x27]+)',s)
+          print(m.group(1) if m else '0.1.0')
+          ")
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="v${VER}"
+            PRE="false"
+            ISTAG="true"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            TAG="v${VER}"
+            PRE="${{ inputs.prerelease }}"
+            ISTAG="false"
+          else
+            VER="${BASE}.${GITHUB_RUN_NUMBER}"
+            TAG="v${VER}"
+            PRE="true"
+            ISTAG="false"
+          fi
+
+          echo "version=$VER"    >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"        >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$ISTAG"   >> "$GITHUB_OUTPUT"
+          echo "版本: $VER  标签: $TAG  预发布: $PRE"
+
+  # ---------------------------------------------------------------- 构建
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      ref: ${{ github.sha }}
+
+  # ---------------------------------------------------------------- 发布
+  publish:
+    name: 发布 Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: 整理文件清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find artifacts -type f -exec cp -v {} release/ \;
+          echo "--- 待发布文件 ---"
+          ls -lh release/
+
+      - name: 生成校验和
+        shell: bash
+        run: |
+          cd release
+          sha256sum * > SHA256SUMS.txt 2>/dev/null || \
+            shasum -a 256 * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 生成发布说明
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          ## Lumen 流明 ${VERSION}
+
+          轻量看图器：DICOM（含多帧序列）/ 相机 RAW / 常见位图。
+          视口驱动解码，200 张 3072² 的 DR 图秒开；导出可选逐像素无损的 16bit PNG/TIFF。
+
+          ### 下载哪个？
+
+          **不想安装 —— 选「portable」**
+
+          | 系统 | 免安装 | 安装版 |
+          |---|---|---|
+          | Windows x64 | \`windows-x64-portable.exe\`（双击即用）<br>\`windows-x64.zip\`（解压即用） | \`windows-x64-setup.exe\` |
+          | macOS Apple 芯片 | \`macos-arm64-portable.zip\` | \`macos-arm64.dmg\` |
+          | macOS Intel | \`macos-x64-portable.zip\` | \`macos-x64.dmg\` |
+          | Linux x64 | \`linux-x64-portable\`（chmod +x 后运行）<br>\`linux-x64.AppImage\` | \`linux-x64.deb\` |
+
+          ### 首次运行提示
+
+          - **Windows**：若 SmartScreen 拦截，点「更多信息 → 仍要运行」（未做代码签名）。
+          - **macOS**：未做 Apple 公证，首次需右键 →「打开」，或执行
+            \`xattr -dr com.apple.quarantine /Applications/Lumen.app\`。
+          - **Linux**：\`chmod +x Lumen-*-portable\` 后 \`./Lumen-*-portable\`。
+
+          ### 校验
+
+          \`\`\`
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+
+          ### 系统要求
+
+          - Windows 10 1809+ / 11（x64）
+          - macOS 11 Big Sur 及以上
+          - Linux x64（glibc 2.31+，需 libfuse2 才能跑 AppImage）
+          EOF
+          cat notes.md
+
+      - name: 创建 / 更新 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: Lumen 流明 ${{ needs.version.outputs.version }}
+          body_path: notes.md
+          draft: false
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.version.outputs.is_tag == 'true' }}
+          files: |
+            release/*
+          fail_on_unmatched_files: false
+          generate_release_notes: false

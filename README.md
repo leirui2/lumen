@@ -1,0 +1,277 @@
+# Lumen 流明
+
+Windows 桌面看图器。一个窗口里同时对付三类格式：**DICOM 序列**、**相机 RAW**、**常见位图**。
+
+设计目标只有一个：**大图不炸内存**。
+
+---
+
+## 为什么是 PySide6 而不是 C++
+
+先量化过才决定。本机（Windows 11 / Ryzen 5 7640HS / 15.2GB）实测：
+
+| 运行时 | 空窗工作集 | 私有提交 |
+|---|---:|---:|
+| 裸 CPython 3.13 | 18.0 MB | 9.4 MB |
+| + tkinter 建空窗 | 29.0 MB | 15.1 MB |
+| + PySide6 QApplication | 43.1 MB | 20.5 MB |
+| Qt6 C++ release（经验值，本机无编译器未实测） | 22–28 MB | — |
+
+语言差距约 15–20MB，而**一张 27Mpx 图就是 100MB 级**。省内存的胜负手在解码策略，不在语言。同一张 6000×4500 JPEG：
+
+| 解码路径 | 增量内存 | 耗时 |
+|---|---:|---:|
+| 全量解 RGB | **+103.6 MB** | 176 ms |
+| JPEG `draft()` 降采样 1/4 | **+6.5 MB** | 113 ms |
+| QImage 全量（ARGB32） | +103.0 MB | 393 ms |
+| 缩到 1600px | +7.3 MB | 48 ms |
+
+DICOM 200 帧（512²×16bit）差得更狠：
+
+| 读法 | 内存 | 耗时 |
+|---|---:|---:|
+| `ds.pixel_array` 全量 | **+100 MB / 峰值 +200 MB** | 19.6 ms |
+| 按帧 seek + `frombuffer` | **+0.5 MB** | 0.5 ms |
+
+**200 倍。** 所以本项目的核心不是"用什么语言"，而是这三条红线：
+
+1. **UI 永远拿不到整图。** 所有像素访问走 `ImageSource.read/render(target_w=...)`，按视口需要降采样。
+2. **16bit 全程 16bit。** 只在最后合成显示那一步查窗到 uint8，中间绝不转 float32（直接翻倍）。
+3. **任何全量驻留都有上限。** 大图从 1:1 退回适应窗口时会重新按降采样解码，把全分辨率纹理释放掉（实测 182.4 → 145.4 MB）。
+
+---
+
+## 内存实录（本机）
+
+| 阶段 | 工作集 | 私有提交 |
+|---|---:|---:|
+| python 启动 | 31.2 MB | 17.8 MB |
+| + QApplication | 41.3 MB | 19.0 MB |
+| MainWindow 空窗 | 132.1 MB | 68.1 MB |
+| 载入 27Mpx JPEG（适应显示） | 147.0 MB | 81.4 MB |
+| 载入 27Mpx JPEG（1:1 全分辨率） | 182.4 MB | — |
+| 载入 60 帧 DICOM | 171.2 MB | 103.9 MB |
+| 载入 16bit TIFF | 173.6 MB | 106.4 MB |
+
+> **踩过的坑**：`numpy` 自带的 OpenBLAS 会按 CPU 逻辑核数（本机 16）预留工作区，**提交内存直接多 354MB**（370.7 vs 16.7）。看图全程一次 BLAS 都不调用。`lumen/__init__.py` 顶部在 import numpy 之前把 `OPENBLAS_NUM_THREADS` 等 5 个变量压成 1，提交内存从 421MB 降到 68MB。
+>
+> 另外：工作集里约 60MB 是 Qt 共享 DLL 的只读页（跨进程共享），任务管理器看到的数字会偏大，看私有提交更准。
+
+---
+
+## 批量导出
+
+工具栏「导出当前图…」（`Ctrl+E`）与「批量导出文件夹…」（`Ctrl+Shift+E`），支持单个文件或当前文件夹全部可识别文件。
+
+### 画质：会不会失真
+
+**结论：选 PNG / TIFF 就是逐像素无损；选 JPEG / WebP 才有损，且可以按质量档控制。**
+
+用你那批 3072×3072 的真实 DR 图（源 18.0 MB）实测：
+
+| 输出 | 大小 | 画质 |
+|---|---:|---|
+| **16bit PNG** | 12.59 MB | **逐像素完全相同，最大差值 0** |
+| **16bit TIFF**（LZW） | 20.07 MB | **逐像素完全相同** |
+| **8bit PNG** | 4.80 MB | **与屏幕所见完全相同**，256/256 灰阶，std 59.6 |
+| JPEG q=100 | 4.85 MB | PSNR 58.5 dB（几乎无损） |
+| JPEG q=96 | 2.85 MB | PSNR 46.5 dB |
+| JPEG q=92 | 1.83 MB | PSNR 44.0 dB（肉眼难辨） |
+| JPEG q=85 | 1.31 MB | PSNR 41.8 dB |
+| JPEG q=75 | 0.92 MB | PSNR 39.8 dB |
+
+PSNR > 40 dB 通常认为肉眼无差。要零损失就选 **PNG 或 TIFF**，它们是无损压缩。
+
+### 16bit 与 8bit 的区别（重要）
+
+| | 写入内容 | 用途 |
+|---|---|---|
+| **16bit（PNG/TIFF）** | **原始像素值**，不套窗宽窗位 | 归档、二次分析、给别的软件重新调窗 |
+| **8bit（所有格式）** | 屏幕所见，已套窗宽窗位，256 级灰阶 | 写报告、发微信、做 PPT |
+
+16bit 是"原始数据"，8bit 是"看的样子"。**窗宽窗位是显示语义，写进 16bit 文件就变成破坏性修改了**，所以 16bit 导出不做窗映射。
+
+JPEG / BMP / WebP **不支持 16bit**（容器规格所限），选了也不给，只在 PNG / TIFF 下提供 16bit 选项。
+
+### 其他选项
+
+| 选项 | 说明 |
+|---|---|
+| 限制长边 | 按需缩到指定像素，0 = 原始尺寸不缩放 |
+| 命名 | 原名（仅换扩展名）/ 序号 `0001` / 前缀 + 序号 |
+| 同名文件 | 自动加序号 / 跳过 / 直接覆盖 |
+| 多帧展开 | 多帧 DICOM 拆成 `_f001`、`_f002`… |
+| 窗宽窗位 | 每张自动窗 / 锁定当前窗 / 不做窗映射 |
+
+### 性能与内存
+
+逐张处理，绝不批量驻留。20 张 3072² 的 DR 图：
+
+- 8bit PNG 批量导出 **3.1 秒**，内存增量 **+100 MB**（多线程最多 6 张同时解码）
+- 若一次读进全部 20 张的 16bit 数据，需要 3.6 GB
+
+导出在后台线程跑，有进度条和逐文件日志，可随时中止。
+
+---
+
+## 支持的格式
+
+| 类别 | 格式 | 说明 |
+|---|---|---|
+| 位图 | JPEG PNG BMP GIF WebP TIFF ICO TGA PPM/PGM PSD SVG | HEIC / AVIF / JXL 需装可选依赖 |
+| DICOM | `.dcm` `.dicom` `.ima` 单帧 + 多帧增强型 | 未压缩语法走帧寻址；压缩语法需 pylibjpeg |
+| 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；像素解码需 `rawpy` |
+| 无头 RAW | `.raw` `.bin16` `.gray16` | 靠同名 sidecar JSON 描述 |
+
+### DICOM 窗宽窗位的自动校正
+
+工业 DR 图经常带着**错误的窗宽窗位标签**。实测一张 3072² 背光板图：标签写 `WC=33497 WW=60043`，而像素的 p1–p99 只落在 `4251–11442`（跨度 7191）。数据全在窗内，映射后却只占用 256 级里的十几级，打开就是一片黑。
+
+`_try_tag_window()` 会校验标签值再决定用不用：
+
+- 落进窗的像素要 ≥ 90%
+- 数据的有效跨度（p99−p1）至少占窗宽的 **50%**（判据叫"动态范围利用率"）
+
+任一条不满足就回退到按 1%/99% 百分位自动定窗。上面那张图自动窗后灰度标准差从 **7.0 → 58.0**，256 级灰阶全部用上。
+
+医学影像的窗通常合理，因此不是一律丢弃标签，而是逐文件校验。
+
+### 无头 RAW 的 sidecar
+
+没有自描述头，无法猜。在同一目录放 `<文件名>.raw.json`：
+
+```json
+{
+  "width": 4096,
+  "height": 3000,
+  "bit_depth": 12,
+  "channels": 1,
+  "byte_order": "little",
+  "header_bytes": 0,
+  "stride_bytes": null,
+  "pattern": "RGGB",
+  "layout": "interleaved"
+}
+```
+
+除 `width` / `height` 外都可省。缺 sidecar 时程序会把上面这段模板直接显示在窗口里，照着填即可。
+
+---
+
+## 操作
+
+| 动作 | 快捷键 |
+|---|---|
+| 打开文件 / 文件夹 | `Ctrl+O` / `Ctrl+Shift+O` |
+| 上一张 / 下一张 | `PgUp` `←` / `PgDown` `→` |
+| 适应窗口 / 1:1 | `0` / `1` |
+| 放大 / 缩小 | `Ctrl+=` / `Ctrl+-` |
+| 左转 / 右转 90° | `R` / `Shift+R` |
+| 重置视图 | `Ctrl+0` |
+| 全屏 | `F11` |
+| 多帧上一帧 / 下一帧 | `[` / `]` |
+| 透明棋盘格开关 | `Ctrl+B` |
+| 退出 | `Esc` |
+
+滚轮缩放锚定鼠标位置；双击在「适应」和「1:1」之间切换；文件/文件夹可以直接拖进窗口。
+
+---
+
+## 安装与运行
+
+```powershell
+cd E:\JAVA\workspace\Lumen
+python -m pip install -e .
+python run.py                  # 或 python -m lumen
+python run.py samples\dcm\ct_series_60.dcm
+```
+
+可选依赖（按需装，装了自动生效，不用改代码）：
+
+```powershell
+python -m pip install rawpy                      # 相机 RAW 像素解码
+python -m pip install pillow-heif                # HEIC/HEIF
+python -m pip install pillow-avif-plugin         # AVIF
+python -m pip install pylibjpeg pylibjpeg-openjpeg pylibjpeg-libjpeg   # 压缩 DICOM
+```
+
+---
+
+## 目录结构
+
+```
+E:\JAVA\workspace\Lumen\
+├─ lumen\
+│  ├─ __init__.py        # 版本 + OpenBLAS 线程压制（必须在 import numpy 前）
+│  ├─ app.py             # 入口：QApplication / 主题 / 图标 / 异常兜底 / 命令行参数
+│  ├─ config.py          # %APPDATA%\Lumen、%LOCALAPPDATA%\Lumen\cache、Settings
+│  ├─ core\              # ← 解码与像素层，禁止 import 任何 UI 模块
+│  │  ├─ source.py       # ImageSource 抽象（read/render/thumbnail）+ ImageMeta
+│  │  ├─ registry.py     # 扩展名 + 内容嗅探 → 解码器派发
+│  │  ├─ convert.py      # 归一化 / 百分位窗 / 窗宽窗位 / 降采样 / to_qimage
+│  │  ├─ raster.py       # 位图（Pillow + 可选 heif/avif + SVG）
+│  │  ├─ dicom.py        # DICOM：帧寻址 + WW/WC + MONOCHROME1
+│  │  ├─ raw.py          # 相机 RAW：TIFF IFD 解析 + rawpy
+│  │  ├─ bareraw.py      # 无头 RAW：sidecar 驱动
+│  │  └─ errors.py       # DecoderUnavailable / UnsupportedFormat
+│  └─ ui\                # ← 只管展示，不碰解码细节
+│     ├─ main_window.py  # 三栏布局、动作、文件流转、错误兜底页
+│     ├─ image_view.py   # QGraphicsView：缩放/平移/旋转/棋盘格
+│     ├─ file_panel.py   # 文件列表 + 惰性缩略图（每 tick 8ms 预算）
+│     ├─ info_panel.py   # 文件/图像/元数据三组
+│     └─ theme.py        # 深色 QSS
+├─ tools\
+│  ├─ make_samples.py    # 生成全部自测样本（不依赖任何现成素材）
+│  ├─ gui_probe.py       # 离屏/真机启动 → 逐文件加载 → 截图 + 记录内存耗时
+│  └─ mem_probe.py       # 分阶段内存阶梯
+├─ tests\test_core.py    # 18 个解码层用例
+└─ samples\              # 生成物，不入库
+```
+
+---
+
+## 自测
+
+```powershell
+python tools\make_samples.py            # 生成 13 个样本（含 2 个故意损坏的）
+python -m pytest tests\test_core.py -q  # 18 passed
+python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shots\
+```
+
+`make_samples.py` 生成的样本覆盖：3000×2000 JPEG、1500×1000 PNG、RGBA PNG、16bit TIFF、WebP、BMP、GIF、单帧/60 帧 DICOM、12bit 裸 RAW + sidecar，以及两个坏文件用来验证错误兜底不炸窗口。
+
+---
+
+## 已知取舍
+
+- **不做非破坏编辑之外的写入。** 调整（亮度/对比度/WW-WC/伪彩）只在内存里，导出另存。
+- **`QPixmap.hasAlphaChannel()` 在 Windows 上不可靠。** 3 通道图经 `fromImage()` 常被转成 ARGB32，于是所有照片都"有 alpha"。棋盘格开关必须按**源数组**判断（`convert.has_transparency()`），否则不透明图也会铺格子。
+- **不用 `fitInView()`。** 在 `QStackedLayout` + `QSplitter` 宿主里它算出的比例只按高度约束（800×600 图进 772×734 视口得到 1.22 而非 0.96），因此 `ImageView._apply_fit()` 自己按视口尺寸算。
+- **`mapToScene()` 在 PySide6 里没有 `QPointF` 重载。** 滚轮缩放的锚点必须先取整成 `QPoint`，否则滚一下就 TypeError。
+- **16bit 窗口走查表而不是 float32。** `arr.astype(np.float32)` 会把 18MB 变成 37MB 再做浮点运算；`window_int()` 用 65536 项 LUT + 一次 gather，3072² 图从 28ms 降到 10ms（降采样后 4ms）。
+- **降采样用切片步长而不是花式索引。** `arr[::sy, ::sx]` 比 `linspace` 生成的坐标数组快 7 倍（7.7ms → 1.1ms），观感无差别。
+- **单帧 DICOM 也走 seek 快路径。** 20 张 3072² 的目录，每张全量 `dcmread` 19ms、seek 8ms，缩略图批量生成时差距被放大。
+- **小图在适应模式下不放大**，保持 1:1 居中，避免 100×100 图标被拉成满屏马赛克。
+- **叠加提示层（欢迎页/错误页）必须 `setCurrentWidget` 切到前台。** `QStackedLayout(StackAll)` 里只 `show()` 不够——`ImageView.drawBackground()` 会画满不透明底色，把提示文字盖掉。
+
+## 真实场景实测（20 张 3072×3072 DR，共 360MB）
+
+| 操作 | 耗时 |
+|---|---|
+| 打开文件夹（首次，含 Qt 控件冷启动） | 600 ms |
+| 打开文件夹（二次） | 74 ms |
+| 生成 20 张缩略图 | 285 ms |
+| 单张切换 | 60 ms |
+| 单张缩略图渲染 | 0.1 ms |
+| 1:1 全分辨率切换 | 44 ms |
+
+内存：空窗 135 MB → 打开该目录 202 MB（含 20 张缩略图 + 主视图）。切 1:1 到 3072² 全分辨率再回适应会重新降采样释放纹理。
+
+---
+
+## 下一阶段
+
+- **M2**：mipmap 金字塔 + 磁盘缩略图缓存（SQLite + WebP），十万张目录秒开；ICC 色彩管理
+- **M3**：DICOM 序列播放、VOI LUT、伪彩、测量（长度/角度/ROI 统计）
+- **M4**：RAW demosaic 选项、白平衡/曝光调整、导出 TIFF/JPEG
+- **M5**：Nuitka 打包单 exe + 文件关联 + 设置持久化

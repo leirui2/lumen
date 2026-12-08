@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+"""应用入口：进程级设置、主题、图标、命令行参数、全局异常兜底。"""
+
+import os
+import sys
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from . import APP_DISPLAY_NAME, APP_NAME, __version__
+from .config import log_path
+from .ui.theme import DARK_QSS
+
+
+def _resource_path(name: str) -> Path:
+    """定位打包进 exe / app bundle 的资源。
+
+    PyInstaller 单文件模式把资源解到 ``sys._MEIPASS``；开发态用源码目录。
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        for cand in (Path(base) / "lumen" / "resources", Path(base) / "resources"):
+            if (cand / name).exists():
+                return cand / name
+        return Path(base) / name
+    return Path(__file__).resolve().parent / "resources" / name
+
+
+def make_icon(size: int = 128) -> QIcon:
+    """优先用打包好的图标文件，找不到再回退到代码绘制。"""
+    for cand in ("lumen.ico", "lumen.png"):
+        p = _resource_path(cand)
+        if p.exists():
+            ic = QIcon(str(p))
+            if not ic.isNull():
+                return ic
+    return _paint_icon(size)
+
+
+def _paint_icon(size: int = 128) -> QIcon:
+    """代码画图标，作为资源缺失时的兜底 —— 一个光圈 + 中心亮点。"""
+    pm = QPixmap(size, size)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c = size / 2.0
+    # 光圈
+    ring = QPainterPath()
+    ring.addEllipse(c - size * 0.42, c - size * 0.42, size * 0.84, size * 0.84)
+    ring.addEllipse(c - size * 0.28, c - size * 0.28, size * 0.56, size * 0.56)
+    p.fillPath(ring, QColor("#3d8bfd"))
+    # 光圈叶片刻痕
+    pen = QPen(QColor(26, 28, 33, 200))
+    pen.setWidthF(max(1.0, size * 0.02))
+    p.setPen(pen)
+    import math
+    for i in range(6):
+        a = math.radians(i * 60 + 15)
+        p.drawLine(
+            int(c + math.cos(a) * size * 0.30), int(c + math.sin(a) * size * 0.30),
+            int(c + math.cos(a) * size * 0.40), int(c + math.sin(a) * size * 0.40),
+        )
+    # 中心
+    p.setBrush(QColor("#e8eefc"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(int(c - size * 0.10), int(c - size * 0.10), int(size * 0.20), int(size * 0.20))
+    p.end()
+    return QIcon(pm)
+
+
+def _install_excepthook(app: QApplication) -> None:
+    def hook(exc_type, exc_value, exc_tb):
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            with open(log_path(), "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except Exception:
+            pass
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        try:
+            box = QMessageBox()
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle(f"{APP_DISPLAY_NAME} 出错了")
+            box.setText(f"{exc_type.__name__}: {exc_value}")
+            box.setDetailedText(text)
+            box.exec()
+        except Exception:
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = hook
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+
+    if sys.platform == "win32":
+        # 让任务栏图标用的是自己的 AppUserModelID
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lumen.Viewer")
+        except Exception:
+            pass
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+
+    app = QApplication(argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
+    app.setOrganizationName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_QSS)
+    app.setWindowIcon(make_icon())
+
+    _install_excepthook(app)
+
+    from .ui.main_window import MainWindow
+    win = MainWindow()
+    win.show()
+
+    # 命令行 / 拖到图标上打开的文件
+    opened = False
+    for arg in argv[1:]:
+        if arg.startswith("-"):
+            continue
+        p = Path(arg)
+        if p.exists():
+            win.open_path(p)
+            opened = True
+            break
+    if not opened and len(argv) > 1:
+        pass
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

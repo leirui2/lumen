@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+"""DICOM：读头 + 按帧取像素 + 窗宽窗位。
+
+内存要点（实测 200 帧×512²×16bit = 100MB）：
+- ``pixel_array`` 全量 = +100MB 常驻、峰值 +200MB，19.6ms
+- 按帧 seek + frombuffer = +0.5MB，0.5ms —— 差 200 倍，所以多帧必须走 seek。
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+from .convert import (apply_window, auto_normalize, downsample, percentile_window,
+                      window_int)
+from .errors import DecoderUnavailable, UnsupportedFormat
+from .source import ImageMeta, ImageSource
+
+try:
+    import pydicom
+    from pydicom.uid import UID
+    _PD_OK = True
+except Exception:  # pragma: no cover
+    _PD_OK = False
+
+# 未压缩、且能整帧随机定位的传输语法
+_UNCOMPRESSED_LE = {
+    "1.2.840.10008.1.2",      # Implicit VR Little Endian
+    "1.2.840.10008.1.2.1",    # Explicit VR Little Endian
+    "1.2.840.10008.1.2.2",    # Explicit VR Big Endian
+}
+
+# 展示给用户看的关键标签（顺序即显示顺序）
+_TAG_KEYS = [
+    ("PatientName", "患者姓名"),
+    ("PatientID", "患者 ID"),
+    ("PatientSex", "性别"),
+    ("PatientAge", "年龄"),
+    ("PatientBirthDate", "出生日期"),
+    ("Modality", "模态"),
+    ("StudyDate", "检查日期"),
+    ("StudyTime", "检查时间"),
+    ("StudyDescription", "检查描述"),
+    ("SeriesDescription", "序列描述"),
+    ("BodyPartExamined", "检查部位"),
+    ("ProtocolName", "扫描方案"),
+    ("AccessionNumber", "检查号"),
+    ("StudyID", "Study ID"),
+    ("SeriesNumber", "序列号"),
+    ("InstanceNumber", "实例号"),
+    ("InstitutionName", "机构"),
+    ("Manufacturer", "厂商"),
+    ("ManufacturerModelName", "设备型号"),
+    ("KVP", "kVp"),
+    ("Exposure", "曝光 mAs"),
+    ("SliceThickness", "层厚 mm"),
+    ("PixelSpacing", "像素间距 mm"),
+    ("WindowCenter", "窗位 WC"),
+    ("WindowWidth", "窗宽 WW"),
+    ("RescaleSlope", "斜率"),
+    ("RescaleIntercept", "截距"),
+    ("PhotometricInterpretation", "光度解释"),
+    ("TransferSyntaxUID", "传输语法"),
+    ("BitsAllocated", "位分配"),
+    ("BitsStored", "有效位"),
+    ("PixelRepresentation", "像素符号"),
+    ("NumberOfFrames", "帧数"),
+    ("StudyInstanceUID", "Study UID"),
+    ("SeriesInstanceUID", "Series UID"),
+    ("SOPInstanceUID", "SOP UID"),
+]
+
+
+def _first(value) -> float | None:
+    """WindowCenter 可能是 MultiValue / '40\\400'。"""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (list, tuple)):
+            return float(value[0])
+        if hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
+            return float(value[0])
+        s = str(value)
+        return float(s.split("\\")[0])
+    except Exception:
+        return None
+
+
+class DicomSource(ImageSource):
+    def __init__(self, path: str | Path) -> None:
+        super().__init__(path)
+        if not _PD_OK:
+            raise DecoderUnavailable("pydicom 未安装，无法读取 DICOM")
+        try:
+            ds = pydicom.dcmread(str(self.path), stop_before_pixels=True, force=False)
+        except Exception as exc:
+            raise UnsupportedFormat(f"DICOM 头解析失败: {exc}") from exc
+
+        rows = int(getattr(ds, "Rows", 0) or 0)
+        cols = int(getattr(ds, "Columns", 0) or 0)
+        frames = int(getattr(ds, "NumberOfFrames", 1) or 1)
+        bits = int(getattr(ds, "BitsAllocated", 16) or 16)
+        spp = int(getattr(ds, "SamplesPerPixel", 1) or 1)
+        photometric = str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2") or "MONOCHROME2")
+        ts = str(getattr(ds.file_meta, "TransferSyntaxUID", "") or "")
+        slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+        intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+
+        self.rows, self.cols = rows, cols
+        self._frames = frames
+        self._bits = bits
+        self._spp = spp
+        self._photometric = photometric.upper()
+        self._ts = ts
+        self._slope = slope
+        self._intercept = intercept
+        self._uncompressed = ts in _UNCOMPRESSED_LE
+        self._little = ts != "1.2.840.10008.1.2.2"
+        self._wc_tag = _first(getattr(ds, "WindowCenter", None))
+        self._ww_tag = _first(getattr(ds, "WindowWidth", None))
+        self._auto_window: tuple[float, float] | None = None
+        self._tag_window_ok: bool | None = None
+        self._cache: tuple[int, np.ndarray] | None = None
+
+        extra = {}
+        for name, label in _TAG_KEYS:
+            if hasattr(ds, name):
+                try:
+                    val = str(getattr(ds, name))
+                except Exception:
+                    continue
+                if val and val not in ("None", ""):
+                    extra[f"{label} [{name}]"] = val
+        extra["文件"] = str(self.path)
+        extra["传输语法类型"] = "未压缩" if self._uncompressed else "已压缩(需要解码器)"
+
+        self.meta = ImageMeta(
+            path=self.path,
+            format="DICOM",
+            width=cols,
+            height=rows,
+            frames=frames,
+            bit_depth=bits,
+            channels=3 if spp == 3 else 1,
+            dtype="uint16" if bits > 8 else "uint8",
+            size_bytes=self.path.stat().st_size,
+            compressed=not self._uncompressed,
+            extra=extra,
+        )
+
+    @property
+    def photometric(self) -> str:
+        return self._photometric
+
+    # ---- 像素 ----------------------------------------------------------
+    def read(self, index: int = 0, target_w: int | None = None) -> np.ndarray:
+        index = max(0, min(index, self._frames - 1))
+        if self._cache and self._cache[0] == index:
+            arr = self._cache[1]
+        else:
+            arr = self._read_frame(index)
+            self._cache = (index, arr)
+        if target_w:
+            arr = downsample(arr, target_w)
+        return arr
+
+    def _read_frame(self, index: int) -> np.ndarray:
+        # 快路径：未压缩 + 单通道，按帧偏移直接 seek。
+        # 单帧也要走 —— 20 张 3072² 的目录，每张全量 dcmread 要 19ms，
+        # seek 只要 8ms，缩略图批量生成时差距被放大。
+        if self._uncompressed and self._spp == 1:
+            arr = self._seek_frame(index)
+            if arr is not None:
+                return arr
+        # 慢路径：整文件解码（压缩语法 / RGB / 定位失败）
+        try:
+            ds = pydicom.dcmread(str(self.path))
+            arr = ds.pixel_array
+        except Exception as exc:
+            raise DecoderUnavailable(
+                f"DICOM 像素解码失败（{self._ts or '未知传输语法'}）。\n"
+                f"压缩帧需要扩展解码器：pip install pylibjpeg pylibjpeg-openjpeg pylibjpeg-libjpeg\n"
+                f"原始错误: {exc}"
+            ) from exc
+        if arr.ndim == 3 and self._frames > 1:
+            arr = arr[index]
+        elif arr.ndim == 4:
+            arr = arr[index]
+        return arr
+
+    def _seek_frame(self, index: int) -> np.ndarray | None:
+        bps = 1 if self._bits <= 8 else 2
+        frame_bytes = self.rows * self.cols * bps * self._spp
+        total = frame_bytes * self._frames
+        try:
+            fs = os.path.getsize(self.path)
+        except OSError:
+            return None
+        off = fs - total
+        if off < 132:  # 头部都不够，说明判断错了（尾部还有元素）
+            return None
+        dtype = np.dtype(("<" if self._little else ">") + ("u1" if bps == 1 else "u2"))
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(off + index * frame_bytes)
+                buf = f.read(frame_bytes)
+        except OSError:
+            return None
+        if len(buf) != frame_bytes:
+            return None
+        arr = np.frombuffer(buf, dtype=dtype).reshape(self.rows, self.cols)
+        return arr.astype(dtype.newbyteorder("="), copy=False)
+
+    # ---- 显示 ----------------------------------------------------------
+    def render(self, index: int = 0, target_w: int | None = None,
+               center: float | None = None, width: float | None = None,
+               invert: bool | None = None) -> np.ndarray:
+        arr = self.read(index, None)
+
+        if self._photometric.startswith("MONOCHROME"):
+            # 大图先降采样再做窗运算：3072² 降到 1835 宽只剩 36% 像素，
+            # 窗口计算量同步下降，视觉上无差别（窗是逐像素线性映射）。
+            work = arr
+            if target_w and arr.shape[1] > target_w * 1.05:
+                work = downsample(arr, target_w)
+
+            c, w = self._resolve_window(center, width, work)
+            do_invert = (self._photometric == "MONOCHROME1") if invert is None else invert
+
+            if self._slope != 1.0 or self._intercept != 0.0:
+                # 有 rescale 时必须先换算，走 float 路径
+                data = work.astype(np.float32, copy=False) * self._slope + self._intercept
+                out = apply_window(data, c, w, invert=do_invert)
+            else:
+                out = window_int(work, c, w, invert=do_invert)
+            if target_w and out.shape[1] > target_w:
+                out = downsample(out, target_w)
+            return out
+
+        out = auto_normalize(arr)
+        if target_w:
+            out = downsample(out, target_w)
+        return out
+
+    def _resolve_window(self, center, width, sample) -> tuple[float, float]:
+        if center is not None and width is not None:
+            return center, width
+        if self._try_tag_window(sample):
+            return self._wc_tag, self._ww_tag   # type: ignore[return-value]
+        if self._auto_window is None:
+            self._auto_window = percentile_window(self._rescaled(sample), 1.0, 99.0)
+        return self._auto_window
+
+    def _rescaled(self, sample: np.ndarray) -> np.ndarray:
+        """把原始像素换算到 HU / 物理值空间。
+
+        窗宽窗位标签永远定义在换算后的空间里（CT 的 WC=40 是 HU，
+        而存储值是 1064）。任何统计、比较都必须先换算，否则量纲错位。
+        """
+        a = np.asarray(sample)
+        if self._slope == 1.0 and self._intercept == 0.0:
+            return a
+        return a.astype(np.float32) * self._slope + self._intercept
+
+    def _try_tag_window(self, sample: np.ndarray) -> bool:
+        """判断文件自带的 WindowCenter/Width 是否可用。
+
+        工业 DR 图常见问题是厂商把窗写错：实测某 3072² 背光板图
+        WC=33497 WW=60043，而 99% 像素落在 4251–11442，套用后整图压成
+        十几级灰阶，肉眼看就是一片黑。医学影像的窗通常合理，所以不一律
+        丢弃，而是校验：窗区间必须与数据实际分布有足够重叠，且落进窗的
+        像素不能太少。
+        """
+        if self._wc_tag is None or self._ww_tag is None:
+            return False
+        if self._ww_tag <= 0:
+            return False
+        if self._tag_window_ok is not None:
+            return self._tag_window_ok
+
+        lo = self._wc_tag - self._ww_tag / 2.0
+        hi = self._wc_tag + self._ww_tag / 2.0
+        sample = self._rescaled(sample)
+        if sample.size > 500_000:
+            step = max(1, sample.size // 500_000)
+            sample = sample.ravel()[::step]
+
+        p1, p50, p99 = np.percentile(sample, [1, 50, 99])
+        inside = float(np.count_nonzero((sample >= lo) & (sample <= hi))) / max(1, sample.size)
+
+        # 判据只有一条：动态范围利用率。
+        #
+        # 工业 DR 的典型故障不是"窗没盖住数据"，而是"窗比数据宽太多"：
+        # 实测 WC=33497 WW=60043，而 p1..p99 只有 4251..11442（跨度 7191），
+        # 利用率 12% —— 数据全在窗内，映射后却只剩十几级灰阶，一片黑。
+        #
+        # 反过来，"窗比数据窄"是正常且刻意的（医用脑窗 WC40/WW400 只框
+        # 脑组织，外圈骨骼本就会饱和），此时利用率 >1 也完全合法。
+        # 所以不能要求落窗比例高，只看利用率是否被浪费。
+        data_span = max(1e-6, float(p99 - p1))
+        util = data_span / float(self._ww_tag)
+        ok = bool(util >= 0.50)
+        if not ok and self._auto_window is None:
+            self._auto_window = (float(p1 + p99) / 2.0, data_span)
+        self._tag_window_ok = ok
+        return ok
+
+    def default_window(self) -> tuple[float, float] | None:
+        """返回当前使用的 (center, width)；未算过时按需计算。"""
+        try:
+            sample = self.read(0, 512)
+        except Exception:
+            return None
+        if self._try_tag_window(sample):
+            return self._wc_tag, self._ww_tag
+        if self._auto_window is None:
+            self._auto_window = percentile_window(self._rescaled(sample), 1.0, 99.0)
+        return self._auto_window

@@ -1,0 +1,256 @@
+name: Build (${{ matrix.name }})
+
+# 三平台 × 两种产物（便携 + 安装）并行构建。
+#
+# 产物命名约定（release job 靠通配符收集）：
+#   Lumen-<ver>-windows-x64-portable.exe
+#   Lumen-<ver>-windows-x64-setup.exe
+#   Lumen-<ver>-macos-arm64.dmg / -macos-x64.dmg
+#   Lumen-<ver>-macos-arm64-portable.zip
+#   Lumen-<ver>-linux-x64.AppImage / .deb / .tar.gz
+#   Lumen-<ver>-linux-x64-portable
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      ref:
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（如 0.1.0）"
+        required: false
+        default: "0.1.0"
+
+env:
+  PYTHONIOENCODING: utf-8
+  LUMEN_VERSION: ${{ inputs.version }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+          - name: macOS arm64
+            os: macos-14
+            platform: macos
+            arch: arm64
+          - name: macOS x64
+            os: macos-13
+            platform: macos
+            arch: x64
+          - name: Linux x64
+            os: ubuntu-22.04
+            platform: linux
+            arch: x64
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pip install pyinstaller
+
+      - name: 生成图标
+        shell: bash
+        run: python tools/make_icon.py
+
+      - name: 运行测试（构建前先把关）
+        shell: bash
+        run: |
+          python tools/make_samples.py
+          python -m pytest tests/ -q
+
+      # ---------------- 便携版（单文件，免安装） ----------------
+      - name: 构建便携版
+        shell: bash
+        env:
+          LUMEN_BUILD_MODE: portable
+        run: |
+          python -m PyInstaller lumen.spec --noconfirm --clean \
+            --distpath dist-portable --workpath build/portable
+
+      # ---------------- 目录版（给安装器用） ----------------
+      - name: 构建目录版
+        shell: bash
+        env:
+          LUMEN_BUILD_MODE: onedir
+        run: |
+          python -m PyInstaller lumen.spec --noconfirm --clean \
+            --distpath dist-onedir --workpath build/onedir
+
+      # =============== Windows 打包 ===============
+      - name: Windows —— 便携 exe 改名
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          mkdir -p out
+          mv dist-portable/Lumen.exe \
+             "out/Lumen-${LUMEN_VERSION}-windows-x64-portable.exe"
+
+      - name: Windows —— 生成安装器
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=$env:LUMEN_VERSION" `
+                  "/DMySourceDir=dist-onedir\Lumen" `
+                  "packaging\windows\installer.iss"
+          Get-ChildItem dist\*.exe | Where-Object { $_.Name -like "*setup*" } |
+            ForEach-Object { Move-Item $_.FullName "out\" }
+
+      - name: Windows —— 目录版打成 zip
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          cd dist-onedir && 7z a -tzip \
+            "../out/Lumen-${LUMEN_VERSION}-windows-x64.zip" Lumen
+
+      # =============== macOS 打包 ===============
+      - name: macOS —— 生成 dmg
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          mkdir -p out
+          APP="dist-onedir/Lumen.app"
+          test -d "$APP" || { echo "Lumen.app 未生成"; ls -R dist-onedir | head -50; exit 1; }
+
+          # 未签名的 app 直接在别的机器跑会被 Gatekeeper 拦；先去掉隔离属性说明
+          # 说明：正式分发需要 Apple Developer ID，此处仅做 ad-hoc 签名
+          codesign --force --deep --sign - "$APP" || echo "ad-hoc 签名失败（不致命）"
+
+          mkdir -p dmgroot
+          cp -R "$APP" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Lumen" -srcfolder dmgroot -ov -format UDZO \
+            "out/Lumen-${LUMEN_VERSION}-macos-${ARCH}.dmg"
+
+          # 便携版：app 打成 zip（mac 的"便携"就是直接解压运行 .app）
+          cd dist-onedir && zip -qry \
+            "../out/Lumen-${LUMEN_VERSION}-macos-${ARCH}-portable.zip" Lumen.app
+        env:
+          ARCH: ${{ matrix.arch }}
+
+      # =============== Linux 打包 ===============
+      - name: Linux —— 便携单文件
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          mkdir -p out
+          mv dist-portable/Lumen \
+             "out/Lumen-${LUMEN_VERSION}-linux-x64-portable"
+          chmod +x "out/Lumen-${LUMEN_VERSION}-linux-x64-portable"
+
+      - name: Linux —— 目录版 tar.gz
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          cd dist-onedir && tar czf \
+            "../out/Lumen-${LUMEN_VERSION}-linux-x64.tar.gz" Lumen
+
+      - name: Linux —— AppImage
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse2 imagemagick desktop-file-utils
+
+          APPDIR="$PWD/AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+          cp -r dist-onedir/Lumen "$APPDIR/usr/bin/Lumen"
+          cp lumen/resources/lumen.png \
+             "$APPDIR/usr/share/icons/hicolor/512x512/apps/lumen.png"
+          cp lumen/resources/lumen.png "$APPDIR/lumen.png"
+
+          cat > "$APPDIR/lumen.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Lumen
+          Name[zh_CN]=Lumen 流明
+          Comment=Lightweight image viewer for DICOM, RAW and common formats
+          Exec=Lumen %F
+          Icon=lumen
+          Categories=Graphics;Viewer;
+          MimeType=image/jpeg;image/png;image/tiff;image/webp;application/dicom;
+          Terminal=false
+          EOF
+
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/bash
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/Lumen/Lumen" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          # 下载 appimagetool（不依赖 FUSE，用 --appimage-extract 方式调用）
+          wget -q -O appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ./appimagetool --appimage-extract >/dev/null
+          ARCH=x86_64 ./squashfs-root/AppRun "$APPDIR" \
+            "out/Lumen-${LUMEN_VERSION}-linux-x64.AppImage"
+
+      - name: Linux —— deb 包
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y -qq ruby ruby-dev build-essential
+          sudo gem install --no-document fpm
+
+          mkdir -p pkgroot/opt/lumen
+          cp -r dist-onedir/Lumen/* pkgroot/opt/lumen/
+          mkdir -p pkgroot/usr/bin
+          ln -s /opt/lumen/Lumen pkgroot/usr/bin/lumen
+          mkdir -p pkgroot/usr/share/applications
+          cat > pkgroot/usr/share/applications/lumen.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Lumen
+          Comment=Lightweight image viewer
+          Exec=/opt/lumen/Lumen %F
+          Icon=/opt/lumen/lumen.png
+          Categories=Graphics;Viewer;
+          Terminal=false
+          EOF
+          cp lumen/resources/lumen.png pkgroot/opt/lumen/lumen.png
+
+          fpm -s dir -t deb -n lumen -v "$LUMEN_VERSION" \
+            --description "Lumen 流明 —— 轻量看图器：DICOM / 相机 RAW / 常见位图" \
+            --url "https://github.com/leirui2/lumen" \
+            --license MIT \
+            -C pkgroot -p "out/Lumen-${LUMEN_VERSION}-linux-x64.deb" \
+            opt usr
+
+      # =============== 上传产物 ===============
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumen-${{ matrix.platform }}-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 列出产物
+        shell: bash
+        run: ls -lh out/

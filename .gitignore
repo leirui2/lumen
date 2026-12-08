@@ -1,0 +1,55 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+dist-*/
+dist_t/
+*.egg
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+
+# ---- 测试与缓存 ----
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# ---- PyInstaller ----
+# 注意：lumen.spec 是手写配置，必须入库（不能忽略 *.spec）
+build/pyi*/
+*.manifest
+
+# ---- 样本（体积大，由 tools/make_samples.py 生成）----
+samples/*
+!samples/.gitkeep
+
+# ---- 截图与临时探针 ----
+build/shots/
+shots/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本地覆盖 ----
+*.local.toml
+
+# ---- 图标与资源（必须入库，打包要用）----
+!lumen/resources/lumen.png
+!lumen/resources/lumen.ico
+!lumen/resources/lumen.icns
+!lumen/resources/.gitkeep
