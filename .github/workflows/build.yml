@@ -132,13 +132,60 @@ jobs:
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          choco install innosetup --no-progress -y
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          # 不依赖 choco 的安装路径（不同镜像版本路径会变），
+          # 直接探测 ISCC.exe 的常见位置。注意 Inno Setup 也常被装到
+          # 用户目录（%LOCALAPPDATA%\Programs），不是只有 Program Files。
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            Write-Host "未找到 Inno Setup，开始安装..."
+            choco install innosetup --no-progress -y
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            # 注册表兜底（HKCU 与 HKLM 都查）
+            foreach ($k in @(
+              "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+              "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+              "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1"
+            )) {
+              if (Test-Path $k) {
+                $loc = (Get-ItemProperty $k).InstallLocation
+                if ($loc) {
+                  $p = Join-Path $loc "ISCC.exe"
+                  if (Test-Path $p) { $iscc = $p; break }
+                }
+              }
+            }
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) {
+            throw "找不到 ISCC.exe，无法生成安装包"
+          }
+          Write-Host "使用: $iscc"
+
+          # MySourceDir 必须传绝对路径：[Files] 的相对基准是 .iss 所在目录
+          # （packaging\windows\），不是仓库根，传相对会被多套一层。
+          $srcDir = (Resolve-Path "dist-onedir\Lumen").Path
+          Write-Host "源目录: $srcDir"
+
           & $iscc "/DMyAppVersion=$env:LUMEN_VERSION" `
-                  "/DMySourceDir=dist-onedir\Lumen" `
+                  "/DMySourceDir=$srcDir" `
                   "packaging\windows\installer.iss"
-          Get-ChildItem dist\*.exe | Where-Object { $_.Name -like "*setup*" } |
-            ForEach-Object { Move-Item $_.FullName "out\" }
+
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 失败，退出码 $LASTEXITCODE" }
+
+          $setup = Get-ChildItem dist\*.exe -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Name -like "*setup*" }
+          if (-not $setup) { throw "安装包未生成" }
+          $setup | ForEach-Object {
+            Write-Host ("安装包: {0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
+            Move-Item $_.FullName "out\"
+          }
 
       - name: Windows —— 目录版打成 zip
         if: matrix.platform == 'windows'

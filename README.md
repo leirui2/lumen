@@ -114,6 +114,93 @@ JPEG / BMP / WebP **不支持 16bit**（容器规格所限），选了也不给�
 
 ---
 
+## 打包与自动发布
+
+仓库地址：<https://github.com/leirui2/lumen>
+
+### 三种触发方式
+
+| 触发 | 结果 |
+|---|---|
+| 推送到 `main` | 自动构建三平台并发布**预发布版**，版本 `0.1.0.<构建号>` |
+| 打 tag `v0.1.0` | 自动构建并发布**正式版**，版本取 tag，标记为 latest |
+| Actions 页面手动运行 | 可指定版本号与是否预发布 |
+
+```bash
+# 发正式版
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+### 每个平台产出两种形态
+
+**免安装版**（你要的 portable）—— 解压/双击即用，不写注册表、不装依赖：
+
+| 系统 | 免安装 | 说明 |
+|---|---|---|
+| Windows x64 | `windows-x64-portable.exe` | 单文件 64MB，双击即用 |
+| Windows x64 | `windows-x64.zip` | 目录版，解压后运行 `Lumen.exe` |
+| macOS arm64/x64 | `macos-*-portable.zip` | 解压双击 `Lumen.app` |
+| Linux x64 | `linux-x64-portable` | 单文件，`chmod +x` 后运行 |
+| Linux x64 | `linux-x64.AppImage` | 免安装，双击或 `chmod +x` 后运行 |
+
+**安装版** —— 有开始菜单、文件关联、卸载入口：
+
+| 系统 | 安装包 | 说明 |
+|---|---|---|
+| Windows x64 | `windows-x64-setup.exe` | Inno Setup，装到用户目录无需管理员 |
+| macOS | `macos-arm64.dmg` / `macos-x64.dmg` | 拖进 Applications |
+| Linux x64 | `linux-x64.deb` | `sudo dpkg -i` |
+
+所有产物附 `SHA256SUMS.txt` 校验。
+
+### 工作流结构
+
+```
+.github/workflows/
+├─ ci.yml       # 每次推送：3 系统 × 2 Python 版本跑测试 + ruff
+├─ build.yml    # 可复用：构建三平台 6 种产物（被 release.yml 调用）
+└─ release.yml  # 定版本 → 调 build → 收集产物 → 发 Release
+```
+
+### 踩过的坑（改 workflow 前必读）
+
+1. **workflow 顶层的 `name` / `run-name` 不能引用 `matrix` 上下文。**
+   写成 `name: Build (${{ matrix.name }})` 会让整个文件校验失败，表现为
+   run 里 `jobs=0`、工作流名显示成 `.github/workflows/build.yml` 路径。
+   `matrix` 只能在 job 内部用。
+
+2. **Python 代码不要塞进 bash heredoc。**
+   正则里的 `['"]`、f-string 的引号会被 shell 吃掉，报
+   `syntax error: unexpected end of file`。版本解析因此独立成
+   `tools/ci_version.py`。
+
+3. **Linux runner 必须设 `QT_QPA_PLATFORM=offscreen`**，否则
+   `QApplication` 构造即 abort，测试全挂。
+
+4. **`lumen.spec` 必须入库**（`.gitignore` 里的 `*.spec` 规则要放行），
+   它是手写配置，不是自动生成的。
+
+### 本地构建
+
+```powershell
+python -m pip install -e ".[dev]"
+python -m pip install pyinstaller
+python tools/make_icon.py
+
+# 免安装单文件
+$env:LUMEN_BUILD_MODE="portable"
+python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
+
+# 安装版目录
+$env:LUMEN_BUILD_MODE="onedir"
+python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
+```
+
+实测体积（Windows）：便携单文件 **64.1 MB**，目录版 **153.6 MB**。
+
+---
+
 ## 支持的格式
 
 | 类别 | 格式 | 说明 |
