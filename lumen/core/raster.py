@@ -92,11 +92,23 @@ class RasterSource(ImageSource):
                 if key in info:
                     val = info[key]
                     if key == "icc_profile":
-                        self.meta.extra["icc_bytes"] = len(val) if val else 0
+                        # 保留原始字节供色彩管理使用；extra 里只放描述，
+                        # 避免把几 KB 二进制塞进元数据面板。
+                        if val:
+                            self._icc = bytes(val)
+                            from .color import describe_profile
+                            self.meta.extra["色彩配置"] = describe_profile(self._icc)
+                            self.meta.extra["ICC 大小"] = f"{len(val)} B"
+                        else:
+                            self._icc = None
                     elif key == "dpi":
                         self.meta.extra["dpi"] = val
                     else:
                         self.meta.extra["has_exif"] = True
+
+    def icc_profile(self) -> bytes | None:
+        """返回嵌入的 ICC 原始字节（没有则为 None）。"""
+        return getattr(self, "_icc", None)
 
     def _init_svg(self) -> None:
         # SVG 只有矢量尺寸，交给 Qt 渲染时再定像素尺寸

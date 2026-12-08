@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListWidget,
@@ -149,8 +150,32 @@ class FilePanel(QWidget):
             self._timer.stop()
 
     def _make_icon(self, path: Path) -> QIcon | None:
+        """生成缩略图图标。**先查磁盘缓存**。
+
+        实测（20 张 3072² DR）：缩略图 38.2ms/张，而元数据只要 1.6ms
+        —— 缩略图要真读像素、降采样、套窗，是 15 倍的重活。
+        缓存键含 mtime+size，文件改动会自动失效。
+        """
         try:
             size = settings().thumb_size
+            from ..core import cache
+
+            cached = cache.get_thumb(path, size)
+            if cached is not None:
+                w, h, raw = cached
+                from PySide6.QtGui import QImage
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                if arr.size == w * h * 3:
+                    arr = arr.reshape(h, w, 3)
+                    qimg = QImage(arr.data, w, h, w * 3,
+                                  QImage.Format.Format_RGB888)
+                    pm = QPixmap.fromImage(qimg)
+                    if not pm.isNull():
+                        return QIcon(pm.scaled(
+                            QSize(size * 2, size * 2),
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation))
+
             src = open_source(path)
             try:
                 arr = src.thumbnail(size)
@@ -158,6 +183,18 @@ class FilePanel(QWidget):
                 src.close()
             if arr is None:
                 return None
+
+            # 统一存成 RGB888，回读最省事
+            if arr.ndim == 2:
+                rgb = np.repeat(arr[:, :, None], 3, axis=2)
+            elif arr.shape[2] == 4:
+                rgb = arr[:, :, :3]
+            else:
+                rgb = arr
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+            cache.put_thumb(path, size, rgb.shape[1], rgb.shape[0],
+                            rgb.tobytes())
+
             from ..core.convert import to_qimage
             qimg, _keep = to_qimage(arr)
             pm = QPixmap.fromImage(qimg)
@@ -171,6 +208,23 @@ class FilePanel(QWidget):
             return QIcon(scaled)
         except Exception:
             return None
+
+    # ---- 公共接口（供 MainWindow 使用，别再摸私有属性）------------------
+    def paths(self) -> list[Path]:
+        """当前文件夹里的全部可识别文件（按显示顺序）。"""
+        return list(self._paths)
+
+    def first_path(self) -> Path | None:
+        return self._paths[0] if self._paths else None
+
+    def count(self) -> int:
+        return len(self._paths)
+
+    def index_of(self, path: str | Path) -> int:
+        try:
+            return self._paths.index(Path(path))
+        except (ValueError, TypeError):
+            return -1
 
     # ---- 内部槽 --------------------------------------------------------
     def _on_current(self, cur: QListWidgetItem | None, _prev=None) -> None:

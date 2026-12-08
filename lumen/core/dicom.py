@@ -121,6 +121,7 @@ class DicomSource(ImageSource):
         self._ww_tag = _first(getattr(ds, "WindowWidth", None))
         self._auto_window: tuple[float, float] | None = None
         self._tag_window_ok: bool | None = None
+        self._raw_span: float | None = None
         self._cache: tuple[int, np.ndarray] | None = None
 
         extra = {}
@@ -305,6 +306,23 @@ class DicomSource(ImageSource):
             self._auto_window = (float(p1 + p99) / 2.0, data_span)
         self._tag_window_ok = ok
         return ok
+
+    def raw_range(self) -> float:
+        """像素值的量级跨度，用于把拖拽增量换算成"物理"窗宽变化。
+
+        取第一帧的 p1..p99 跨度（不是 max-min：极值通常是坏点或饱和区，
+        会把灵敏度带偏）。带缓存，调窗时每次拖动都要问它。
+        """
+        if getattr(self, "_raw_span", None) is not None:
+            return self._raw_span
+        try:
+            sample = self.read(0, 512)
+            lo, hi = percentile_window(self._rescaled(sample), 1.0, 99.0)
+            span = max(1.0, float(hi - lo))
+        except Exception:
+            span = 4096.0
+        self._raw_span = span
+        return span
 
     def default_window(self) -> tuple[float, float] | None:
         """返回当前使用的 (center, width)；未算过时按需计算。"""

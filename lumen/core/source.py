@@ -89,6 +89,14 @@ class ImageSource(ABC):
     def switch_frame(self, index: int) -> None:
         """多帧序列切换时的钩子（M1 无状态，直读）。"""
 
+    def icc_profile(self) -> bytes | None:
+        """嵌入的 ICC 配置原始字节；没有返回 None。
+
+        默认实现返回 None —— 只有位图（JPEG/TIFF/PNG/WebP）通常带 ICC，
+        DICOM 与 RAW 属于"原始数据"，不做色彩管理转换。
+        """
+        return None
+
 
 class StaticSource(ImageSource):
     """把内存里已解好的数组包成 ImageSource（测试、剪贴板、生成图用）。"""

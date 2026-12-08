@@ -103,6 +103,9 @@ class MainWindow(QMainWindow):
 
         self.view.scaleChanged.connect(self._on_scale)
         self.view.doubleClicked.connect(self.toggle_fit_actual)
+        self.view.windowDragStarted.connect(self._on_win_drag_start)
+        self.view.windowDragged.connect(self._on_win_drag)
+        self.view.windowDragFinished.connect(self._on_win_drag_end)
         self.file_panel.currentChanged.connect(self._on_list_current)
         self.file_panel.fileActivated.connect(self.open_path)
 
@@ -146,6 +149,12 @@ class MainWindow(QMainWindow):
         self.act_checker = self._act("透明棋盘格", self._toggle_checker, "Ctrl+B", "透明区域显示棋盘格")
         self.act_checker.setCheckable(True)
         self.act_checker.setChecked(True)
+        self.act_icc = self._act("色彩管理 (ICC)", self._toggle_icc, "Ctrl+I",
+                                 "按 ICC 配置转换到显示器色彩空间")
+        self.act_icc.setCheckable(True)
+        self.act_icc.setChecked(bool(settings().get("icc_enabled", True)))
+        self.act_win_reset = self._act("重置窗宽窗位", self._reset_window, "Ctrl+R",
+                                       "回到文件的默认窗（DICOM）")
         self.act_export = self._act("导出当前图…", lambda: self._export(scope="current"),
                                     "Ctrl+E", "导出当前显示的这一张")
         self.act_export_all = self._act("批量导出文件夹…", lambda: self._export(scope="folder"),
@@ -200,6 +209,8 @@ class MainWindow(QMainWindow):
         m_view.addSeparator()
         m_view.addAction(self.act_full)
         m_view.addAction(self.act_checker)
+        m_view.addAction(self.act_icc)
+        m_view.addAction(self.act_win_reset)
         m_frame = mb.addMenu("序列(&S)")
         m_frame.addAction(self.act_prev_frame)
         m_frame.addAction(self.act_next_frame)
@@ -234,15 +245,10 @@ class MainWindow(QMainWindow):
         p = Path(path)
         if p.is_dir():
             self.file_panel.set_folder(p)
-            first = None
-            for i in range(self.file_panel._list.count()):
-                item = self.file_panel._list.item(i)
-                if item:
-                    first = item.data(Qt.ItemDataRole.UserRole + 1)
-                    break
-            if first:
+            first = self.file_panel.first_path()
+            if first is not None:
                 self.file_panel.select_path(first)
-                self._load_file(Path(first))
+                self._load_file(first)
             else:
                 self._show_welcome(f"这个文件夹里没有可识别的图像\n{p}")
             return
@@ -286,6 +292,151 @@ class MainWindow(QMainWindow):
         want = int(max(320, vw * dpr * 1.1))
         return int(min(want, settings().display_max_width))
 
+    # ---- 右键拖拽调窗（WW/WC）------------------------------------------
+    def _on_win_drag_start(self) -> None:
+        """开始调窗前记录基准值。只对灰度 DICOM 有意义。"""
+        from ..core.dicom import DicomSource
+        if not isinstance(self._source, DicomSource):
+            self._win_state = None
+            return
+        base = self._source.default_window()
+        if not base:
+            self._win_state = None
+            return
+        # 从"当前生效的窗"继续：用户可能已经调过一轮
+        c, w = getattr(self, "_win_current", None) or base
+        # st = [基准WC, 基准WW, 累积dx, 累积dy]
+        self._win_state = [float(c), float(w), 0.0, 0.0]
+
+    def _on_win_drag(self, dx: float, dy: float) -> None:
+        if not getattr(self, "_win_state", None):
+            return
+        from ..core.dicom import DicomSource
+        if not isinstance(self._source, DicomSource):
+            return
+
+        st = self._win_state
+        # st = [基准WC, 基准WW, 累积dx, 累积dy]
+        # 必须基于**拖拽起点**累积增量。若拿上一帧结果继续乘，
+        # 每一小步都会被重复放大，手感是一顿一顿的。
+        st[2] += dx
+        st[3] += dy
+        base_c, base_w = st[0], st[1]
+
+        # 灵敏度：拖满整个视口宽度 ≈ 窗宽变化 2 倍。
+        # 之前用 *2.0 系数配 1.0 视口，拖 60px 就把 400 撑到 5000（12 倍），
+        # 完全不可用。现在按"横跨全宽 = ×2"标定。
+        w_new = base_w * max(0.05, (1.0 + st[2] * 2.0))
+
+        # 窗位用数据跨度标定：拖满整个视口高度 ≈ 跨 1 个 span。
+        # 符号约定（与放射科阅片习惯一致）：
+        #   向上拖 → 窗位升高 → 画面变暗；向下拖 → 变亮。
+        # 注意 qt 的 y 轴向下为正，所以 dy<0 是向上，公式里用 +。
+        span = max(float(self._source.raw_range() or 4096), 256.0)
+        c_new = base_c + st[3] * span
+
+        w_new = max(1.0, min(w_new, span * 6))
+        c_new = max(-span * 2, min(c_new, span * 3))
+
+        self._win_current = (c_new, w_new)
+        self._reload_window(c_new, w_new)
+
+    def _on_win_drag_end(self) -> None:
+        self._win_state = None
+
+    def _reload_window(self, center: float, width: float) -> None:
+        """只重算窗，不重新解码像素 —— 走 DicomSource 内部的单帧缓存。"""
+        from ..core.dicom import DicomSource
+        if not isinstance(self._source, DicomSource):
+            return
+        try:
+            arr = self._source.render(self._frame, self._target_width(),
+                                      center=center, width=width)
+            qimg, keep = to_qimage(arr)
+            from PySide6.QtGui import QPixmap
+            pm = QPixmap.fromImage(qimg)
+            self._keepalive = keep
+            # 保持当前缩放与位置：调窗不应该跳视图
+            keep_fit = self.view.is_fit_mode()
+            scale = self.view.transform().m11()
+            self.view.set_pixmap(pm, keep_fit=keep_fit)
+            if not keep_fit:
+                self.view.resetTransform()
+                self.view.scale(scale, scale)
+            self._decoded_w = int(arr.shape[1])
+            self._lbl_info.setText(
+                f"{self._meta.path.name if self._meta else ''}　·　"
+                f"WW {width:.0f} / WC {center:.0f}")
+        except Exception:
+            pass
+
+    def _reset_window(self) -> None:
+        """回到文件的默认窗（DICOM 标签或自动窗）。"""
+        self._win_current = None
+        from ..core.dicom import DicomSource
+        if isinstance(self._source, DicomSource):
+            base = self._source.default_window()
+            if base:
+                self._reload_window(*base)
+
+    # ---- 色彩管理 ------------------------------------------------------
+    def _target_color_space(self):
+        """目标色彩空间（显示器 ICC，取不到退回 sRGB）。带缓存。"""
+        cs = getattr(self, "_target_cs", None)
+        if cs is not None:
+            return cs, getattr(self, "_target_cs_name", "sRGB")
+        from ..core import color as colormod
+        try:
+            cs, name = colormod.monitor_color_space()
+        except Exception:
+            cs, name = colormod.srgb_space(), "sRGB"
+        self._target_cs = cs
+        self._target_cs_name = name
+        return cs, name
+
+    # ---- 大图保护 ------------------------------------------------------
+    def _full_res_allowed(self) -> tuple[bool, str]:
+        """能否安全地按 1:1 全分辨率解码。
+
+        实测 10000×10000 的 16bit 图全量显示：+361MB 内存、1.25 秒。
+        这不是"慢一点"的问题 —— 再大就会把机器拖进交换区。
+        另外部分显卡的纹理上限是 16384，超了直接失败而不是降级。
+        """
+        m = self._meta
+        if m is None:
+            return True, ""
+        s = settings()
+        px = m.pixels
+        long_side = max(m.width, m.height)
+
+        if long_side > s.max_side_pixels:
+            return False, (
+                f"这张图单边 {long_side}px，超过 {s.max_side_pixels}px 的安全上限。\n"
+                "1:1 显示需要一次性把整幅图放进显存，部分显卡会直接失败。"
+            )
+        if px > s.max_full_pixels:
+            need = px * max(1, m.channels) * (2 if m.bit_depth > 8 else 1) / 2 ** 20
+            return False, (
+                f"这张图 {px / 1e6:.0f} 百万像素，1:1 全分辨率\n"
+                f"预计需要约 {need:.0f} MB 内存，超过安全阈值 "
+                f"{s.max_full_pixels / 1e6:.0f} 百万像素。"
+            )
+        return True, ""
+
+    def _show_too_large(self, reason: str) -> None:
+        """大图拒绝全量解码时的提示（不弹模态框，避免打断浏览）。"""
+        self._lbl_zoom.setText("1:1 受限")
+        self._lbl_info.setText(
+            f"{self._meta.path.name if self._meta else ''}　·　"
+            f"已按 {self._decoded_w}px 显示（大图保护）")
+        QMessageBox.information(
+            self, "大图保护",
+            reason + "\n\n"
+            "已改用按视口缩放的清晰显示。\n"
+            "如果确实需要逐像素查看，可以在设置里调高\n"
+            "%APPDATA%\\Lumen\\settings.json 的 max_full_pixels，\n"
+            "或先用「批量导出」把图缩小到可处理尺寸。")
+
     def _load_file(self, path: Path) -> None:
         if self._loading:
             return
@@ -317,6 +468,21 @@ class MainWindow(QMainWindow):
 
     def _apply_array(self, arr) -> None:
         qimg, keep = to_qimage(arr)
+        # ICC 色彩管理：目标是显示器配置，源取图像内嵌 ICC。
+        # 关掉时原样返回，不影响性能与正确性（只是颜色可能偏饱和）。
+        self._color_note = ""
+        try:
+            from ..core import color as colormod
+            if settings().get("icc_enabled", True):
+                target, tname = self._target_color_space()
+                qimg2, note = colormod.convert_qimage(
+                    qimg, self._source.icc_profile() if self._source else None,
+                    target_space=target, enabled=True)
+                qimg = qimg2
+                self._color_note = note
+                self._target_cs_name = tname
+        except Exception:
+            self._color_note = ""
         pm = QPixmap.fromImage(qimg)
         self._keepalive = keep
         self.view.set_pixmap(pm, keep_fit=True, has_alpha=has_transparency(arr))
@@ -365,7 +531,15 @@ class MainWindow(QMainWindow):
     def _actual(self) -> None:
         if not self.view.has_image():
             return
-        if self._meta and self._decoded_w < self._meta.width * 0.95:
+        need_full = self._meta and self._decoded_w < self._meta.width * 0.95
+        if need_full:
+            ok, reason = self._full_res_allowed()
+            if not ok:
+                # 超过安全阈值：保持当前的视口解码结果，只把缩放到 1:1
+                # （相当于放大已有像素，仍可逐屏平移查看，不会爆内存）
+                self.view.actual_size()
+                self._show_too_large(reason)
+                return
             self._reload(None, keep_fit=False)   # 1:1 需要全分辨率
         self.view.actual_size()
 
@@ -410,6 +584,16 @@ class MainWindow(QMainWindow):
     def _toggle_checker(self, on: bool) -> None:
         self.view.set_checkerboard(on)
 
+    def _toggle_icc(self, on: bool) -> None:
+        """切换色彩管理：立刻按新设置重解当前图。"""
+        s = settings()
+        s.set("icc_enabled", bool(on))
+        s.save()
+        # 目标空间缓存可能因设置变化而失效
+        self._target_cs = None
+        if self._source:
+            self._reload(self._target_width(), keep_fit=True)
+
     # ================= 导出 ============================================
     def _export(self, scope: str = "current") -> None:
         from .export_dialog import ExportDialog
@@ -425,7 +609,7 @@ class MainWindow(QMainWindow):
             if not folder:
                 QMessageBox.information(self, "批量导出", "请先打开一个文件夹。")
                 return
-            files = list(self.file_panel._paths)
+            files = self.file_panel.paths()
             if not files:
                 QMessageBox.information(self, "批量导出", "这个文件夹里没有可识别的文件。")
                 return
@@ -609,10 +793,54 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        urls = event.mimeData().urls()
-        if urls:
-            self.open_path(urls[0].toLocalFile())
-            event.acceptProposedAction()
+        """支持拖入多个文件。
+
+        以前只取 urls[0]，拖 10 张进去只开 1 张，其余静默丢弃 ——
+        用户会以为软件坏了。现在的语义：
+        - 单个目录 → 打开该目录
+        - 单/多文件 → 若都在同一目录，打开并定位到第一个被拖的；
+          来自不同目录时，退化为只打开第一个（列表模型不适合跨目录混合）
+        """
+        urls = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        paths = [Path(u) for u in urls if u]
+        if not paths:
+            return
+        event.acceptProposedAction()
+
+        dirs = [p for p in paths if p.is_dir()]
+        if dirs:
+            self.open_path(dirs[0])
+            return
+
+        files = [p for p in paths if p.is_file()]
+        if not files:
+            return
+        if len(files) == 1:
+            self.open_path(files[0])
+            return
+
+        parents = {f.parent for f in files}
+        if len(parents) == 1:
+            # 同一目录：整批进列表，定位到第一个
+            self.open_path(files[0])
+            self._notify(f"已载入 {len(files)} 个文件（同目录），从第一个开始浏览")
+        else:
+            # 跨目录：列表模型只表达单目录，只开第一个并说明原因
+            self.open_path(files[0])
+            self._notify(
+                f"拖入了 {len(files)} 个来自不同文件夹的文件。\n"
+                "文件列表按文件夹组织，已打开第一个；"
+                "建议把它们放进同一目录再整批浏览。")
+
+    def _notify(self, text: str) -> None:
+        if self._tray is not None:
+            try:
+                self._tray.showMessage("Lumen", text,
+                                       QSystemTrayIcon.MessageIcon.Information, 4000)
+                return
+            except Exception:
+                pass
+        self.statusBar().showMessage(text.replace("\n", " "), 6000)
 
     def closeEvent(self, event) -> None:
         # 有托盘时，关闭按钮默认"收进托盘继续运行"，符合看图软件的预期

@@ -19,6 +19,11 @@ CHECKER = 8          # 透明区棋盘格边长（场景像素）
 class ImageView(QGraphicsView):
     scaleChanged = Signal(float)      # 显示百分比，如 137.0
     doubleClicked = Signal()
+    # 右键拖拽 = 调窗宽窗位（放射科标准操作）。
+    # 水平拖 = 窗宽（对比度），垂直拖 = 窗位（亮度）。
+    windowDragStarted = Signal()
+    windowDragged = Signal(float, float)   # (dx, dy) 归一化增量
+    windowDragFinished = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -49,6 +54,8 @@ class ImageView(QGraphicsView):
         self._has_alpha = False
         self._checker = True
         self._brush = None
+        self._win_drag = False
+        self._win_last = QPointF()
 
     # ---- 内容 ----------------------------------------------------------
     def set_pixmap(self, pm: QPixmap, keep_fit: bool = True, has_alpha: bool | None = None) -> None:
@@ -236,6 +243,41 @@ class ImageView(QGraphicsView):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+    # ---- 右键拖拽调窗 --------------------------------------------------
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._has_image:
+            self._win_drag = True
+            self._win_last = event.position()
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            self.windowDragStarted.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._win_drag:
+            pos = event.position()
+            # 用视口尺寸归一化，不同窗口大小手感一致
+            w = max(1, self.viewport().width())
+            h = max(1, self.viewport().height())
+            dx = (pos.x() - self._win_last.x()) / w
+            dy = (pos.y() - self._win_last.y()) / h
+            self._win_last = pos
+            if abs(dx) > 0 or abs(dy) > 0:
+                self.windowDragged.emit(dx, dy)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._win_drag:
+            self._win_drag = False
+            self.unsetCursor()
+            self.windowDragFinished.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

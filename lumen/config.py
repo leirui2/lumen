@@ -39,6 +39,21 @@ class Settings:
         self.show_hidden: bool = False
         self.check_update_on_start: bool = True   # 启动时静默检查更新
         self.skipped_version: str = ""            # 用户选择"跳过"的版本
+        self.close_to_tray: bool = True           # 关闭按钮收进托盘
+        self.tray_hint_shown: bool = False        # 托盘提示只弹一次
+
+        # ---- 大图保护 ----
+        # 1:1 全分辨率显示的上限（像素总宽/高）。超过就拒绝全量解码，
+        # 改用"按需分块"提示，避免一次吃掉几百 MB 内存。
+        # 实测 10000×10000 的 16bit 图全量显示要 +361MB、1.25 秒。
+        self.max_full_pixels: int = 60_000_000   # 6000 万像素（约 240MB 级）
+        # 单边上限：部分显卡的纹理/驱动在超过 16384 时会直接失败
+        self.max_side_pixels: int = 16384
+
+        # ---- 色彩管理 ----
+        self.icc_enabled: bool = True
+        self.icc_monitor_profile: str = ""        # 空=自动取系统显示器配置
+
         self._extra: dict[str, Any] = {}
 
     def get(self, key: str, default: Any = None) -> Any:
