@@ -318,29 +318,46 @@ python -m pip install pylibjpeg pylibjpeg-openjpeg pylibjpeg-libjpeg   # 压缩 
 E:\JAVA\workspace\Lumen\
 ├─ lumen\
 │  ├─ __init__.py        # 版本 + OpenBLAS 线程压制（必须在 import numpy 前）
+│  ├─ _version.py        # 版本号唯一来源（CI 从这里读）
 │  ├─ app.py             # 入口：QApplication / 主题 / 图标 / 异常兜底 / 命令行参数
 │  ├─ config.py          # %APPDATA%\Lumen、%LOCALAPPDATA%\Lumen\cache、Settings
+│  ├─ resources\         # 图标 lumen.png / .ico / .icns（tools/make_icon.py 生成）
 │  ├─ core\              # ← 解码与像素层，禁止 import 任何 UI 模块
 │  │  ├─ source.py       # ImageSource 抽象（read/render/thumbnail）+ ImageMeta
 │  │  ├─ registry.py     # 扩展名 + 内容嗅探 → 解码器派发
-│  │  ├─ convert.py      # 归一化 / 百分位窗 / 窗宽窗位 / 降采样 / to_qimage
+│  │  ├─ convert.py      # 归一化 / 百分位窗 / 窗宽窗位 / LUT / 降采样 / to_qimage
 │  │  ├─ raster.py       # 位图（Pillow + 可选 heif/avif + SVG）
-│  │  ├─ dicom.py        # DICOM：帧寻址 + WW/WC + MONOCHROME1
+│  │  ├─ dicom.py        # DICOM：帧寻址 + WW/WC + MONOCHROME1 + 窗有效性校验
 │  │  ├─ raw.py          # 相机 RAW：TIFF IFD 解析 + rawpy
 │  │  ├─ bareraw.py      # 无头 RAW：sidecar 驱动
+│  │  ├─ export.py       # 批量导出引擎（位深/命名/并发，纯逻辑不依赖 Qt）
 │  │  └─ errors.py       # DecoderUnavailable / UnsupportedFormat
 │  └─ ui\                # ← 只管展示，不碰解码细节
 │     ├─ main_window.py  # 三栏布局、动作、文件流转、错误兜底页
 │     ├─ image_view.py   # QGraphicsView：缩放/平移/旋转/棋盘格
 │     ├─ file_panel.py   # 文件列表 + 惰性缩略图（每 tick 8ms 预算）
 │     ├─ info_panel.py   # 文件/图像/元数据三组
+│     ├─ export_dialog.py# 批量导出对话框（后台线程 + 进度 + 可中止）
 │     └─ theme.py        # 深色 QSS
+├─ packaging\
+│  └─ windows\
+│     ├─ installer.iss        # Inno Setup 安装器脚本
+│     └─ test_installer.ps1   # 本地编译安装包的自检脚本
+├─ .github\workflows\
+│  ├─ ci.yml             # 3 系统 × 2 Python 跑测试 + ruff
+│  ├─ build.yml          # 可复用：三平台 6 种产物
+│  └─ release.yml        # 定版本 → 构建 → 发 Release
 ├─ tools\
 │  ├─ make_samples.py    # 生成全部自测样本（不依赖任何现成素材）
+│  ├─ make_icon.py       # 生成 .png/.ico/.icns
+│  ├─ syntax_check.py    # 语法闸门（用 compile()，见下）
+│  ├─ ci_version.py      # CI 版本号解析
 │  ├─ gui_probe.py       # 离屏/真机启动 → 逐文件加载 → 截图 + 记录内存耗时
 │  └─ mem_probe.py       # 分阶段内存阶梯
-├─ tests\test_core.py    # 18 个解码层用例
-└─ samples\              # 生成物，不入库
+├─ tests\                # 56 个用例：test_core / test_export / test_syntax_gate
+├─ lumen.spec            # PyInstaller 配置（手写，必须入库）
+├─ samples\              # 生成物，不入库
+└─ LICENSE / README.md / pyproject.toml / run.py
 ```
 
 ---
@@ -349,9 +366,24 @@ E:\JAVA\workspace\Lumen\
 
 ```powershell
 python tools\make_samples.py            # 生成 13 个样本（含 2 个故意损坏的）
-python -m pytest tests\test_core.py -q  # 18 passed
+python tools\syntax_check.py            # 语法闸门（用 compile()，见下）
+python -m pytest tests\ -q              # 56 passed
 python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shots\
 ```
+
+三个测试文件分工：
+
+| 文件 | 覆盖 |
+|---|---|
+| `test_core.py` | 解码层：位深保真、帧寻址、窗宽窗位、坏文件兜底 |
+| `test_export.py` | 导出：位深拒绝、无损校验、命名策略、并发与取消 |
+| `test_syntax_gate.py` | 语法闸门本身（防止有人改回 `py_compile`） |
+
+> **语法闸门为什么必须用 `compile()`**：实测同一份「`import` 之后写
+> `from __future__`」的代码，`ast.parse` 放行、`py_compile` 放行、
+> 只有 `compile()` 报错。PEP 236 这条规则在字节码生成阶段才检查。
+> 上次 `raw.py` 就是被这样放过去的——PyInstaller 只给一条 WARNING，
+> 程序照常打包，运行时才让相机 RAW 静默失效。
 
 `make_samples.py` 生成的样本覆盖：3000×2000 JPEG、1500×1000 PNG、RGBA PNG、16bit TIFF、WebP、BMP、GIF、单帧/60 帧 DICOM、12bit 裸 RAW + sidecar，以及两个坏文件用来验证错误兜底不炸窗口。
 
