@@ -6,10 +6,11 @@ import html
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
-                               QMessageBox, QSplitter, QStackedLayout, QWidget)
+                               QMenu, QMessageBox, QSplitter, QStackedLayout,
+                               QSystemTrayIcon, QWidget)
 
 from ..config import settings
 from ..core.convert import has_transparency, to_qimage
@@ -44,6 +45,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Lumen 流明")
         self.resize(1280, 820)
         self.setAcceptDrops(True)
+        # 必须显式设置窗口图标：QApplication.setWindowIcon() 只是给
+        # 没有自己图标的窗口兜底，而主窗口在部分平台/主题下不会继承，
+        # 结果任务栏与托盘都是空白。这里直接绑到窗口上。
+        try:
+            from ..app import make_icon
+            self._app_icon = make_icon()
+            self.setWindowIcon(self._app_icon)
+        except Exception:
+            self._app_icon = None
 
         self._source: ImageSource | None = None
         self._meta = None
@@ -53,6 +63,9 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._fullscreen = False
         self._normal_state = None
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_hint_shown = False
+        self._quitting = False
 
         # ---- 中央：叠一层提示文字 --------------------------------------
         self.view = ImageView()
@@ -95,6 +108,11 @@ class MainWindow(QMainWindow):
 
         self._restore_geometry()
         self._show_welcome()
+        self._setup_tray()
+        try:
+            self._tray_hint_shown = bool(settings().get("tray_hint_shown", False))
+        except Exception:
+            self._tray_hint_shown = False
 
     # ================= 构建 UI =========================================
     def _act(self, text: str, slot, shortcut=None, tip: str = "") -> QAction:
@@ -121,7 +139,7 @@ class MainWindow(QMainWindow):
         self.act_full = self._act("全屏", self.toggle_fullscreen, "F11", "全屏 (F11)")
         self.act_prev_frame = self._act("上一帧", lambda: self._step_frame(-1), "[", "上一帧 (多帧文件)")
         self.act_next_frame = self._act("下一帧", lambda: self._step_frame(1), "]", "下一帧 (多帧文件)")
-        self.act_quit = self._act("退出", self.close, None, "退出 (Esc)")
+        self.act_quit = self._act("退出", self.quit_app, "Ctrl+Q", "完全退出 (Ctrl+Q)")
         self.act_about = self._act("关于 Lumen", self._about)
         self.act_update = self._act("检查更新…", self._check_update, "Ctrl+U",
                                     "从 GitHub 检查并安装新版本")
@@ -480,6 +498,101 @@ class MainWindow(QMainWindow):
         self._show_hint()
         self._lbl_info.setText(f"{path.name}　·　{kind}")
 
+    # ================= 系统托盘 ========================================
+    def _setup_tray(self) -> None:
+        """建立托盘图标。
+
+        为什么需要：最小化后窗口只剩任务栏一项，用户很容易"找不到"。
+        有托盘就能常驻通知区，点击即还原，右键有常用动作。
+        """
+        if self._tray is not None:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self._app_icon is None:
+            return
+
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip("Lumen 流明")
+
+        menu = QMenu(self)
+        act_show = menu.addAction("显示主窗口")
+        act_show.triggered.connect(self._restore_from_tray)
+        menu.addSeparator()
+        act_open = menu.addAction("打开文件…")
+        act_open.triggered.connect(self._tray_open_file)
+        act_open_dir = menu.addAction("打开文件夹…")
+        act_open_dir.triggered.connect(self._tray_open_folder)
+        menu.addSeparator()
+        act_quit = menu.addAction("退出")
+        act_quit.triggered.connect(self.quit_app)
+        tray.setContextMenu(menu)
+        # 菜单要留住引用，否则会被回收
+        self._tray_menu = menu
+
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self._fullscreen:
+            self.showFullScreen()
+
+    def _tray_open_file(self) -> None:
+        self._restore_from_tray()
+        self.open_file_dialog()
+
+    def _tray_open_folder(self) -> None:
+        self._restore_from_tray()
+        self.open_folder_dialog()
+
+    def _notify_minimized_to_tray(self) -> None:
+        """第一次最小化时提示一次"已缩到托盘"，之后不再打扰。"""
+        if self._tray is None or self._tray_hint_shown:
+            return
+        self._tray_hint_shown = True
+        try:
+            self._tray.showMessage(
+                "Lumen 仍在运行",
+                "已最小化到系统托盘，点击托盘图标即可重新打开。",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+        except Exception:
+            pass
+        try:
+            settings().set("tray_hint_shown", True)
+        except Exception:
+            pass
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        # 最小化 -> 收进托盘（保留在通知区，不占任务栏）
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized() and self._tray is not None:
+                self._notify_minimized_to_tray()
+
+    def quit_app(self) -> None:
+        """真正退出（托盘菜单用）。区别于 close()，后者按设置可能只是隐藏。"""
+        self._quitting = True
+        if self._tray is not None:
+            self._tray.hide()
+            self._tray = None
+        self._close_source()
+        self._save_geometry()
+        QApplication.quit()
+
     # ================= 窗口事件 ========================================
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -502,6 +615,14 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def closeEvent(self, event) -> None:
+        # 有托盘时，关闭按钮默认"收进托盘继续运行"，符合看图软件的预期
+        # （用户可能只是想清掉窗口）。要真退出用托盘菜单的"退出"或 Ctrl+Q。
+        if (self._tray is not None and not self._quitting
+                and settings().get("close_to_tray", True)):
+            event.ignore()
+            self.hide()
+            self._notify_minimized_to_tray()
+            return
         self._close_source()
         self._save_geometry()
         super().closeEvent(event)
