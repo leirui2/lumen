@@ -1,0 +1,501 @@
+"""检查更新与自动升级。
+
+设计要点：
+
+1. **只认 GitHub Releases 的 tag 与 assets**，不做增量补丁 —— 每平台一个
+   完整包，简单可靠。
+2. **区分安装版与免安装版**。这决定"能不能自动装"：
+   - 安装版（Inno Setup / deb / dmg）：下载后可直接拉起安装程序，重启即新版。
+   - 免安装版（portable.exe / AppImage / zip）：文件正被自己占用，
+     Windows 上无法自我替换，只能下载到旁边并提示用户手动换。
+3. **校验和必查**。Release 里带 SHA256SUMS.txt，下载完必须逐字节比对，
+   不匹配就删掉并报错。
+4. **不静默安装**。用户点了按钮才下载，装之前还要再确认一次。
+
+整个模块不 import Qt，便于测试。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from .errors import LumenError
+
+REPO = "leirui2/lumen"
+API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+API_LIST = f"https://api.github.com/repos/{REPO}/releases"
+
+USER_AGENT = "Lumen-Updater"
+TIMEOUT = 20
+
+
+class UpdateError(LumenError):
+    """检查/下载/安装过程中的可预期失败。message 直接展示给用户。"""
+
+
+# ---------------------------------------------------------------- 版本号 ----
+_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:[-+].*)?$")
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """把 "v0.1.0.11" / "0.1.0" 解析成可比较的元组。
+
+    只去掉**末尾**的 0，且至少保留一位：
+    0.1.0 → (0,1)，0.1.0.0 → (0,1)，0.1.0.11 → (0,1,0,11)。
+    不能把中间或前导的 0 也删掉，否则 0.1.0.11 会变成 (1,11)，
+    和 1.11 撞车。
+    """
+    m = _VERSION_RE.match((text or "").strip())
+    if not m:
+        return ()
+    parts = [int(x) for x in m.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def is_newer(latest: str, current: str) -> bool:
+    a, b = parse_version(latest), parse_version(current)
+    if not a or not b:
+        return False
+    return a > b
+
+
+# ---------------------------------------------------------------- 平台 ----
+def current_platform() -> str:
+    s = sys.platform
+    if s == "win32":
+        return "windows"
+    if s == "darwin":
+        return "macos"
+    return "linux"
+
+
+def current_arch() -> str:
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "x64"
+    if m in ("arm64", "aarch64"):
+        return "arm64"
+    return m
+
+
+def detect_install_kind() -> str:
+    """判断当前是安装版还是免安装版。
+
+    判据按可靠性从高到低：
+    1. Windows 安装版：exe 位于 Program Files / %LOCALAPPDATA%\\Programs，
+       或同目录有 Inno Setup 写的 unins*.exe。
+    2. macOS：在 /Applications 下算安装版。
+    3. Linux：在 /opt 或 /usr 下算安装版（deb 的布局）。
+    4. 其余按免安装处理（含 PyInstaller onefile 解包、源码运行）。
+    """
+    exe = Path(sys.executable).resolve()
+    plat = current_platform()
+
+    if plat == "windows":
+        # Inno Setup 的卸载器是强证据
+        if list(exe.parent.glob("unins*.exe")):
+            return "installed"
+        low = str(exe).lower().replace("/", "\\")
+        for marker in ("\\program files\\", "\\program files (x86)\\", "\\programs\\lumen\\"):
+            if marker in low:
+                return "installed"
+        return "portable"
+
+    if plat == "macos":
+        # 打包后的 exe 在 Lumen.app/Contents/MacOS/
+        s = str(exe)
+        if "/Applications/" in s or "/Applications/" in os.getcwd():
+            return "installed"
+        if ".app/Contents/MacOS/" in s:
+            return "installed" if s.startswith("/Applications/") else "portable"
+        return "portable"
+
+    for prefix in ("/opt/", "/usr/"):
+        if str(exe).startswith(prefix):
+            return "installed"
+    return "portable"
+
+
+def asset_candidates(install_kind: str | None = None) -> list[str]:
+    """按优先级列出本平台可能的产物名（用子串匹配，不含版本号）。
+
+    安装版优先挑安装包；免安装版优先挑 portable / AppImage。
+    注意 `.zip` 的产物名是 `windows-x64.zip`（没有额外连字符），
+    所以不能简单拼 "windows-x64-" + ".zip"。
+    """
+    plat, arch = current_platform(), current_arch()
+    kind = install_kind or detect_install_kind()
+    prefix = f"{plat}-{arch}"
+
+    if plat == "windows":
+        if kind == "installed":
+            return [f"{prefix}-setup.exe", f"{prefix}.zip", f"{prefix}-portable.exe"]
+        return [f"{prefix}-portable.exe", f"{prefix}.zip", f"{prefix}-setup.exe"]
+
+    if plat == "macos":
+        if kind == "installed":
+            return [f"{prefix}.dmg", f"{prefix}-portable.zip"]
+        return [f"{prefix}-portable.zip", f"{prefix}.dmg"]
+
+    # linux（产物名固定 x64）
+    if kind == "installed":
+        return ["linux-x64.deb", "linux-x64.AppImage", "linux-x64.tar.gz"]
+    return ["linux-x64.AppImage", "linux-x64-portable", "linux-x64.tar.gz"]
+
+
+# ---------------------------------------------------------------- 数据 ----
+@dataclass
+class ReleaseAsset:
+    name: str
+    url: str
+    size: int = 0
+
+    @property
+    def is_checksum(self) -> bool:
+        return self.name.upper().startswith("SHA256")
+
+
+@dataclass
+class ReleaseInfo:
+    tag: str
+    version: str
+    name: str = ""
+    notes: str = ""
+    page_url: str = ""
+    prerelease: bool = False
+    published_at: str = ""
+    assets: list[ReleaseAsset] = field(default_factory=list)
+
+    def pick_asset(self, install_kind: str | None = None) -> ReleaseAsset | None:
+        wanted = asset_candidates(install_kind)
+        for key in wanted:
+            for a in self.assets:
+                if a.is_checksum:
+                    continue
+                if key.lower() in a.name.lower():
+                    return a
+        return None
+
+    def checksum_asset(self) -> ReleaseAsset | None:
+        for a in self.assets:
+            if a.is_checksum:
+                return a
+        return None
+
+
+# ---------------------------------------------------------------- 网络 ----
+def _get(url: str, *, raw: bool = False, timeout: int = TIMEOUT):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "application/octet-stream" if raw else "application/vnd.github+json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read() if raw else json.load(r)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise UpdateError(
+                "没有找到可用的发行版。\n"
+                "可能是仓库还没有发布过正式版本，或网络被拦截。"
+            ) from exc
+        if exc.code == 403:
+            raise UpdateError(
+                "GitHub 接口限流（403）。\n请过几分钟再试。"
+            ) from exc
+        raise UpdateError(f"GitHub 返回错误：HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise UpdateError(
+            f"连不上 GitHub：{exc.reason}\n请检查网络或代理设置。"
+        ) from exc
+    except TimeoutError as exc:
+        raise UpdateError("请求超时，请稍后重试。") from exc
+
+
+def _to_release(data: dict) -> ReleaseInfo:
+    assets = [
+        ReleaseAsset(name=a.get("name", ""), url=a.get("browser_download_url", ""),
+                     size=int(a.get("size") or 0))
+        for a in data.get("assets", [])
+    ]
+    tag = data.get("tag_name", "") or ""
+    ver = tag[1:] if tag.startswith("v") else tag
+    return ReleaseInfo(
+        tag=tag,
+        version=ver,
+        name=data.get("name", "") or "",
+        notes=data.get("body", "") or "",
+        page_url=data.get("html_url", "") or "",
+        prerelease=bool(data.get("prerelease")),
+        published_at=data.get("published_at", "") or "",
+        assets=assets,
+    )
+
+
+def fetch_latest(current: str, *, include_prerelease: bool = True) -> ReleaseInfo | None:
+    """取最新版本，没有更新时返回 None。
+
+    **不能依赖 /releases/latest**：这个端点只返回「非预发布且非草稿」的
+    最新版；本项目 main 推送生成的都是 prerelease，该端点会一直 404。
+    所以先拉列表自己挑最高版本，列表为空或全失败时才退回 latest。
+
+    之前踩过：list 分支判定"无更新"返回 None 之后继续往下走，
+    又去打 /releases/latest，于是把"已是最新"误报成"检查失败"。
+    """
+    if include_prerelease:
+        try:
+            items = _get(API_LIST + "?per_page=30")
+        except UpdateError:
+            items = None
+
+        if isinstance(items, list):
+            if not items:
+                raise UpdateError(
+                    "这个仓库还没有发布过任何版本。\n"
+                    "等第一次 Release 生成后再来检查。"
+                )
+            releases = [_to_release(d) for d in items
+                        if not d.get("draft") and d.get("tag_name")]
+            releases = [r for r in releases if parse_version(r.version)]
+            if not releases:
+                raise UpdateError(
+                    "拿到的发行版信息里没有可识别的版本号。\n"
+                    "可能是仓库刚建、Release 还没生成完。"
+                )
+            releases.sort(key=lambda r: parse_version(r.version), reverse=True)
+            newest = releases[0]
+            return newest if is_newer(newest.version, current) else None
+        # 列表请求本身失败 -> 落到下面的 latest 兜底
+
+    # 只看正式版（include_prerelease=False）才走 latest
+    try:
+        data = _get(API_LATEST)
+    except UpdateError:
+        # 只有预发布时这里必然 404；此时明确告诉调用方"没有正式版"
+        return None
+    rel = _to_release(data)
+    return rel if is_newer(rel.version, current) else None
+
+
+def parse_checksums(text: str) -> dict[str, str]:
+    """解析 sha256sum 输出，返回 {文件名: 小写 hash}。"""
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[0]) == 64:
+            name = parts[1].lstrip("*").strip()
+            out[name] = parts[0].lower()
+    return out
+
+
+def download_asset(
+    asset: ReleaseAsset,
+    dest_dir: Path,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> Path:
+    """流式下载（大文件不能一次读进内存）。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / asset.name
+    part = dest.with_suffix(dest.suffix + ".part")
+
+    req = urllib.request.Request(asset.url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "application/octet-stream",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or asset.size or 0)
+            done = 0
+            with open(part, "wb") as f:
+                while True:
+                    if is_cancelled and is_cancelled():
+                        raise UpdateError("已取消下载。")
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+    except UpdateError:
+        part.unlink(missing_ok=True)
+        raise
+    except urllib.error.URLError as exc:
+        part.unlink(missing_ok=True)
+        raise UpdateError(f"下载失败：{exc.reason}") from exc
+    except Exception as exc:                       # noqa: BLE001
+        part.unlink(missing_ok=True)
+        raise UpdateError(f"下载失败：{type(exc).__name__}: {exc}") from exc
+
+    part.replace(dest)
+    return dest
+
+
+def sha256_of(path: Path, *, chunk: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def verify_checksum(file: Path, expected: str) -> None:
+    actual = sha256_of(file)
+    if actual.lower() != (expected or "").lower():
+        raise UpdateError(
+            "校验和不匹配，文件可能下载不完整或被篡改。\n"
+            f"期望 {expected[:16]}…\n实际 {actual[:16]}…"
+        )
+
+
+# ---------------------------------------------------------------- 安装 ----
+def _wait_script_win() -> str:
+    """生成一个"等主进程退出后再装"的批处理。
+
+    为什么必须这样：Windows 不允许替换正在运行的可执行文件。
+    桌面上那个 exe 还开着，直接启动安装包会被它自己占用。
+    """
+    return (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        ":wait\r\n"
+        "tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n"
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto wait\r\n"
+        ")\r\n"
+        "start \"\" \"{installer}\" {args}\r\n"
+        "del \"%~f0\"\r\n"
+    )
+
+
+def launch_installer(file: Path, *, silent: bool = False) -> None:
+    """拉起安装程序。调用后本进程应立即退出。"""
+    plat = current_platform()
+    suffix = file.suffix.lower()
+
+    if plat == "windows":
+        args = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS" if silent else ""
+        exe = Path(sys.executable).resolve()
+        if getattr(sys, "frozen", False):
+            script = Path(tempfile.gettempdir()) / "lumen_update.bat"
+            script.write_text(
+                _wait_script_win().format(pid=os.getpid(),
+                                          installer=str(file), args=args),
+                encoding="utf-8", newline="")
+            subprocess.Popen(
+                ["cmd.exe", "/c", "start", "", str(script)],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+        else:
+            subprocess.Popen([str(file)] + ([args] if args else []))
+        return
+
+    if plat == "macos":
+        if suffix == ".dmg":
+            subprocess.Popen(["open", str(file)])
+        elif suffix == ".zip":
+            subprocess.Popen(["open", "-R", str(file)])   # 在访达里显示
+        else:
+            subprocess.Popen(["open", str(file)])
+        return
+
+    # Linux：deb 用系统安装器；AppImage 直接换文件
+    if suffix == ".deb":
+        for cmd in (["xdg-open", str(file)],
+                    ["pkexec", "dpkg", "-i", str(file)]):
+            try:
+                subprocess.Popen(cmd)
+                return
+            except (FileNotFoundError, PermissionError):
+                continue
+        raise UpdateError(
+            "无法自动调用安装程序。\n请手动执行：\n"
+            f"sudo dpkg -i {file}"
+        )
+    subprocess.Popen(["xdg-open", str(file.parent)])
+    return
+
+
+def install_hint(file: Path) -> str:
+    """给免安装版的手动替换说明。"""
+    kind = detect_install_kind()
+    plat = current_platform()
+    exe = Path(sys.executable).resolve()
+
+    if kind == "installed":
+        return ""
+
+    if plat == "windows":
+        return (
+            "当前是免安装版，程序文件正在运行，无法自动替换。\n\n"
+            f"新版本已下载到：\n{file}\n\n"
+            "请关闭 Lumen，然后用新版覆盖旧版（或直接运行新版）。"
+        )
+    if plat == "macos":
+        return (
+            "当前是免安装版。\n\n"
+            f"新版本已下载到：\n{file}\n\n"
+            "请解压后替换现有的 Lumen.app。"
+        )
+    return (
+        "当前是免安装版。\n\n"
+        f"新版本已下载到：\n{file}\n\n"
+        "请给它可执行权限后替换旧文件：\n"
+        f"chmod +x {file.name}"
+    )
+
+
+def update_cache_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
+    p = Path(base) / "Lumen" / "update"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def cleanup_old_downloads(keep: Path | None = None) -> None:
+    """清掉上次残留的 .part 与旧包，避免缓存无限增长。"""
+    d = update_cache_dir()
+    for p in d.iterdir():
+        if not p.is_file():
+            continue
+        if keep is not None and p == keep:
+            continue
+        if p.suffix == ".part" or p.suffix in (".exe", ".dmg", ".zip",
+                                               ".deb", ".AppImage"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def human_size(n: int) -> str:
+    f = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if f < 1024:
+            return f"{f:.1f} {unit}"
+        f /= 1024
+    return f"{f:.1f} TB"

@@ -281,6 +281,48 @@ python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
 
 ---
 
+## 自动更新
+
+菜单 **帮助 → 检查更新…**（`Ctrl+U`），或程序启动 3 秒后自动静默检查（可在设置里关闭）。
+
+### 两种形态，两种行为
+
+自动更新最麻烦的地方在于**程序不能替换正在运行的自己**。所以按安装类型分流：
+
+| 当前形态 | 判定依据 | 点"下载"之后 |
+|---|---|---|
+| **安装版** | 同目录有 `unins*.exe`；或在 `Program Files` / `%LOCALAPPDATA%\Programs` 下 | 下载 → 校验 → **自动拉起安装程序**，Lumen 先退出，装完即新版 |
+| **免安装版** | 其余情况（portable.exe、AppImage、源码运行） | 下载 → 校验 → **提示文件位置**，需手动替换 |
+
+安装版的自动化细节：Windows 上由生成的 `%TEMP%\lumen_update.bat` 先轮询主进程 PID，等它退出后再启动安装包（`tasklist /FI "PID eq N"` 循环）——不这样做，exe 被自己占用，安装会失败。
+
+### 版本发现走 release 列表，不走 `/releases/latest`
+
+这是一个真实踩过的坑：**本项目 main 推送生成的全是 prerelease，而 GitHub 的 `/releases/latest` 只返回非预发布版，那个端点恒 404**。
+
+第一版实现里，列表分支判定"无更新"返回 `None` 之后又继续往下打 `latest`，于是把「已是最新」误报成「检查失败」。现在：
+
+- 拉 `/releases?per_page=30`，自己筛 `draft`、按版本号排序取最高；
+- 列表拿不到才退回 `latest`，且失败时安静返回 `None`（静默检查不该弹错误框）；
+- 仓库一个 release 都没有时才抛明确错误。
+
+### 安全
+
+- **SHA256 必校验**：从 Release 的 `SHA256SUMS.txt` 取对应条目，逐字节比对，不匹配立刻删除并报错。
+- **不静默安装**：下载完成后还要再确认一次才启动安装器。
+- 下载走 `%LOCALAPPDATA%\Lumen\update\`，下次检查前清掉旧包与 `.part` 残留。
+
+### 关闭自动检查
+
+```powershell
+$env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
+```
+
+或在 `%APPDATA%\Lumen\settings.json` 里写 `"check_update_on_start": false`。
+选择"跳过这个版本"会把版本号记进 `skipped_version`，同一版本不再提示。
+
+---
+
 ## 支持的格式
 
 | 类别 | 格式 | 说明 |

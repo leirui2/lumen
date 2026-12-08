@@ -133,8 +133,13 @@ def main(argv: list[str] | None = None) -> int:
             win.open_path(p)
             opened = True
             break
-    if not opened and len(argv) > 1:
-        pass
+
+    # 启动后静默检查更新（无网络/无新版时完全静默，不打扰）
+    if os.environ.get("LUMEN_NO_UPDATE_CHECK") != "1":
+        try:
+            win._silent_update_check()
+        except Exception:
+            pass
 
     return app.exec()
 

@@ -6,7 +6,7 @@ import html
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
                                QMessageBox, QSplitter, QStackedLayout, QWidget)
@@ -123,6 +123,8 @@ class MainWindow(QMainWindow):
         self.act_next_frame = self._act("下一帧", lambda: self._step_frame(1), "]", "下一帧 (多帧文件)")
         self.act_quit = self._act("退出", self.close, None, "退出 (Esc)")
         self.act_about = self._act("关于 Lumen", self._about)
+        self.act_update = self._act("检查更新…", self._check_update, "Ctrl+U",
+                                    "从 GitHub 检查并安装新版本")
         self.act_checker = self._act("透明棋盘格", self._toggle_checker, "Ctrl+B", "透明区域显示棋盘格")
         self.act_checker.setCheckable(True)
         self.act_checker.setChecked(True)
@@ -184,6 +186,8 @@ class MainWindow(QMainWindow):
         m_frame.addAction(self.act_prev_frame)
         m_frame.addAction(self.act_next_frame)
         m_help = mb.addMenu("帮助(&H)")
+        m_help.addAction(self.act_update)
+        m_help.addSeparator()
         m_help.addAction(self.act_about)
 
     def _build_statusbar(self) -> None:
@@ -523,12 +527,95 @@ class MainWindow(QMainWindow):
             pass
 
     def _about(self) -> None:
-        from .. import __version__
+        from .. import APP_VERSION_DISPLAY
+        from ..core import updater
+        kind = "安装版" if updater.detect_install_kind() == "installed" else "免安装版"
         QMessageBox.about(
             self,
             "关于 Lumen",
-            f"<b>Lumen 流明</b> {__version__}<br><br>"
+            f"<b>Lumen 流明</b> {APP_VERSION_DISPLAY}<br><br>"
             "轻量看图器：DICOM / 相机 RAW / 常见位图<br>"
             "PySide6 · 视口驱动解码 · 16bit 直通显示<br><br>"
-            "<span style='color:#888'>E:\\JAVA\\workspace\\Lumen</span>",
+            f"<span style='color:#888'>{kind}　·　"
+            f"{updater.current_platform()} {updater.current_arch()}<br>"
+            "https://github.com/leirui2/lumen</span>",
         )
+
+    # ================= 更新 ============================================
+    def _check_update(self) -> None:
+        from .update_dialog import UpdateDialog
+        dlg = UpdateDialog(self, auto_check=True)
+        dlg.exec()
+
+    def _silent_update_check(self) -> None:
+        """启动后台静默检查。有新版本才提示，失败完全静默。
+
+        不阻塞界面：用 QTimer 延后 3 秒再发起，避免拖慢启动。
+        """
+        from PySide6.QtCore import QTimer
+        try:
+            from ..config import settings
+            if not settings().get("check_update_on_start", True):
+                return
+        except Exception:
+            pass
+        QTimer.singleShot(3000, self._do_silent_check)
+
+    def _do_silent_check(self) -> None:
+        from PySide6.QtCore import QThread
+        from ..core import updater
+        from .. import __version__
+
+        try:
+            from ..config import settings
+            skipped = settings().get("skipped_version", "")
+        except Exception:
+            skipped = ""
+
+        class _W(QObject):
+            done = Signal(object, object)
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.done.emit(
+                        updater.fetch_latest(__version__, include_prerelease=True),
+                        None)
+                except Exception as exc:              # noqa: BLE001
+                    self_inner.done.emit(None, exc)
+
+        thread = QThread(self)
+        worker = _W()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def on_done(rel, err):
+            thread.quit()
+            thread.wait(2000)
+            if err is not None or rel is None:
+                return
+            if skipped and skipped == rel.version:
+                return
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("有新版本")
+            box.setText(f"Lumen 发现新版本 <b>{rel.version}</b>。")
+            box.setInformativeText("现在就查看更新内容并下载吗？")
+            btn_now = box.addButton("立即查看", QMessageBox.ButtonRole.AcceptRole)
+            btn_skip = box.addButton("跳过这个版本", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("以后再说", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is btn_now:
+                self._check_update()
+            elif box.clickedButton() is btn_skip:
+                try:
+                    from ..config import settings
+                    s = settings()
+                    s.set("skipped_version", rel.version)
+                    s.save()
+                except Exception:
+                    pass
+
+        worker.done.connect(on_done)
+        self._update_thread = thread
+        self._update_worker = worker
+        thread.start()
