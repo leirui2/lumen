@@ -194,6 +194,34 @@ git push origin v0.1.0
      `MySourceDir` 一律传**绝对路径**。
    - 另外 `Languages\` 下没有 `English.isl`，英文/中文都在 `Default.isl`。
 
+7. **QSS 的相对路径基准是进程工作目录，不是样式表所在目录。**
+   下拉箭头、勾选标记这类图片要走 `url()`，必须用绝对路径。
+   `theme.py` 在导入时把 `lumen/resources` 解析成绝对路径再插进样式表，
+   打包后靠 `sys._MEIPASS` 定位。
+
+8. **QSS 的 border 三角技巧在 Fusion 下不渲染。**
+   给 `::down-arrow` 写 `border-*: transparent` + `border-top: 4px solid`
+   这种做法，实测出来的是一块空白方块。必须用真实图片资源。
+
+9. **下拉弹层是独立顶层窗口。** 不写
+   `QComboBox QAbstractItemView { ... }` 就用系统默认配色，
+   深色主题下选中项与背景同色，几乎看不见。
+
+### macOS runner 在部分账户不可用
+
+本仓库实测：36 个 macOS job 中 **0 个成功**，33 个 cancelled、3 个排队。
+取消特征很具体——`runner_name` 为空、`steps` 为空、
+`started_at` 与 `completed_at` 在同一秒，即 job 根本没分配到机器就被撤了。
+这是账户层面的 macOS runner 可用性限制，不是 workflow 写错。
+
+因此：
+
+- `build.yml` 给矩阵加了 `experimental` 标记，macOS 两条 `continue-on-error`；
+- `ci.yml` 的 macOS 测试同样可选；
+- `release.yml` 的 publish 用 `!cancelled()` 放宽，部分平台失败也发布已有产物。
+
+**Windows 与 Linux 的包会正常发出来；macOS 一旦拿到 runner 就自动恢复，无需改配置。**
+
 ### 本地验证安装器
 
 ```powershell

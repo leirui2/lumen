@@ -148,8 +148,13 @@ class ExportDialog(QDialog):
         self.sp_start = QSpinBox()
         self.sp_start.setRange(0, 999999)
         self.sp_start.setValue(1)
+        self.sp_start.setMinimumWidth(80)
+        # 前缀框吃掉余量，序号框定宽 —— 否则窄窗口下"起始序号"标签
+        # 会被挤到前缀框文字上。
         hpre.addWidget(self.ed_prefix, 1)
-        hpre.addWidget(QLabel("起始序号"))
+        lbl_start = QLabel("起始序号")
+        lbl_start.setMinimumWidth(56)
+        hpre.addWidget(lbl_start)
         hpre.addWidget(self.sp_start)
         form2.addRow("前缀 / 序号", hpre)
 
