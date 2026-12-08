@@ -178,8 +178,36 @@ git push origin v0.1.0
 3. **Linux runner 必须设 `QT_QPA_PLATFORM=offscreen`**，否则
    `QApplication` 构造即 abort，测试全挂。
 
-4. **`lumen.spec` 必须入库**（`.gitignore` 里的 `*.spec` 规则要放行），
+4. **release 不能用 `cancel-in-progress: true`。**
+   连续推送时新 run 会取消旧 run，而 macOS runner 排队最久，每次都是它
+   被掐掉（1 秒内 cancelled），产物永远出不来。发布任务要用带 `run_id`
+   的独立 group。CI 则可以取消旧的——它便宜。
+
+5. **`lumen.spec` 必须入库**（`.gitignore` 里的 `*.spec` 规则要放行），
    它是手写配置，不是自动生成的。
+
+6. **Inno Setup 的三个路径陷阱**（都在本地实编译才暴露）：
+   - `LicenseFile` / `SetupIconFile` / `OutputDir` 相对 **.iss 所在目录**
+     （`packaging\windows\`）解析，要写 `..\..\` 前缀；
+   - `SourcePath` 是 ISCC 预定义**只读**变量，不能赋值；
+   - `[Files]` 的 `Source` 相对基准同样是 .iss 目录，所以
+     `MySourceDir` 一律传**绝对路径**。
+   - 另外 `Languages\` 下没有 `English.isl`，英文/中文都在 `Default.isl`。
+
+### 本地验证安装器
+
+```powershell
+# 1. 先构建目录版
+$env:LUMEN_BUILD_MODE="onedir"
+python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
+
+# 2. 编译安装包（需要 Inno Setup 6）
+powershell -File packaging\windows\test_installer.ps1
+```
+
+实测：目录版 153.6 MB → 安装包 **45.2 MB**（lzma2/max 压缩），编译 52 秒。
+Inno Setup 可能装在 `%LOCALAPPDATA%\Programs\Inno Setup 6\` 而非
+`Program Files`，脚本会逐个探测。
 
 ### 本地构建
 

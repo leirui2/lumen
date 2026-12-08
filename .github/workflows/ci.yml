@@ -59,24 +59,9 @@ jobs:
 
       - name: 语法检查
         shell: bash
-        run: |
-          python - <<'PY'
-          import py_compile, pathlib, sys
-          bad = []
-          for p in pathlib.Path("lumen").rglob("*.py"):
-              try:
-                  py_compile.compile(str(p), doraise=True,
-                                     cfile=str(p) + ".tmpc")
-              except Exception as e:
-                  bad.append((str(p), str(e)[:200]))
-          for p in pathlib.Path("lumen").rglob("*.tmpc"):
-              p.unlink(missing_ok=True)
-          if bad:
-              for p, e in bad:
-                  print(f"SYNTAX ERROR {p}: {e}")
-              sys.exit(1)
-          print("全部文件语法通过")
-          PY
+        # 直接把脚本写进独立文件再执行：heredoc 里的 Python 缩进会被
+        # YAML 的 block scalar 吃掉，导致 IndentationError。
+        run: python tools/syntax_check.py
 
       - name: 跑测试
         shell: bash
