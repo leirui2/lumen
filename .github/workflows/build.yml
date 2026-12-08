@@ -1,6 +1,11 @@
-name: Build (${{ matrix.name }})
+name: Build
 
 # 三平台 × 两种产物（便携 + 安装）并行构建。
+#
+# 注意：workflow 顶层的 name / run-name 不能引用 matrix 上下文，
+# 只有 job 内部（含 job.name）才可以使用 ${{ matrix.* }}。
+# 写成 name: Build (${{ matrix.name }}) 会让整个文件校验失败，
+# 表现为 run 里 jobs=0、工作流名显示成文件路径。
 #
 # 产物命名约定（release job 靠通配符收集）：
 #   Lumen-<ver>-windows-x64-portable.exe
