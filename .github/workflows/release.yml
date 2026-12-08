@@ -55,39 +55,19 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
       is_tag: ${{ steps.v.outputs.is_tag }}
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - id: v
+        name: 计算版本号
         shell: bash
-        run: |
-          set -euo pipefail
-          BASE=$(python3 -c "
-          import re,pathlib
-          s=pathlib.Path('lumen/_version.py').read_text(encoding='utf-8')
-          m=re.search(r'VERSION\s*=\s*[\"\x27]([^\"\x27]+)',s)
-          print(m.group(1) if m else '0.1.0')
-          ")
-
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-            TAG="v${VER}"
-            PRE="false"
-            ISTAG="true"
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
-            VER="${{ inputs.version }}"
-            TAG="v${VER}"
-            PRE="${{ inputs.prerelease }}"
-            ISTAG="false"
-          else
-            VER="${BASE}.${GITHUB_RUN_NUMBER}"
-            TAG="v${VER}"
-            PRE="true"
-            ISTAG="false"
-          fi
-
-          echo "version=$VER"    >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG"        >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
-          echo "is_tag=$ISTAG"   >> "$GITHUB_OUTPUT"
-          echo "版本: $VER  标签: $TAG  预发布: $PRE"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: python tools/ci_version.py
 
   # ---------------------------------------------------------------- 构建
   build:
