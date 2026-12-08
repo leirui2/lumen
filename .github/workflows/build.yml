@@ -42,24 +42,31 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # 只用 apple-silicon 的 macos-14，靠 PyInstaller 的 target_arch
+      # 交叉产出 x64 包 —— 避免追踪 macos-13 / macos-15-intel 这类
+      # Intel 标签的退役节奏（macos-13 已于 2025 年退役）。
       matrix:
         include:
           - name: Windows x64
             os: windows-latest
             platform: windows
             arch: x64
+            target_arch: ""
           - name: macOS arm64
             os: macos-14
             platform: macos
             arch: arm64
+            target_arch: arm64
           - name: macOS x64
-            os: macos-13
+            os: macos-14
             platform: macos
             arch: x64
+            target_arch: x86_64
           - name: Linux x64
             os: ubuntu-22.04
             platform: linux
             arch: x64
+            target_arch: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -106,6 +113,7 @@ jobs:
         shell: bash
         env:
           LUMEN_BUILD_MODE: portable
+          LUMEN_TARGET_ARCH: ${{ matrix.target_arch }}
         run: |
           python -m PyInstaller lumen.spec --noconfirm --clean \
             --distpath dist-portable --workpath build/portable
@@ -115,6 +123,7 @@ jobs:
         shell: bash
         env:
           LUMEN_BUILD_MODE: onedir
+          LUMEN_TARGET_ARCH: ${{ matrix.target_arch }}
         run: |
           python -m PyInstaller lumen.spec --noconfirm --clean \
             --distpath dist-onedir --workpath build/onedir

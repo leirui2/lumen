@@ -40,6 +40,10 @@ IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 
+# macOS 交叉架构：在 arm64 runner 上产出 x86_64 包。
+# 空字符串表示"与运行环境一致"。
+TARGET_ARCH = os.environ.get("LUMEN_TARGET_ARCH", "").strip() or None
+
 # ---------------------------------------------------------------- 数据文件
 datas = [(str(ROOT / "lumen" / "resources"), "lumen/resources")]
 datas += collect_data_files("pydicom")     # 字典、调色板
@@ -107,7 +111,7 @@ exe_kwargs = dict(
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
-    target_arch=None,
+    target_arch=TARGET_ARCH,
     codesign_identity=None,
     entitlements_file=None,
     icon=str(icon_file) if icon_file else None,
