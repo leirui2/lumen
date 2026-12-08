@@ -9,6 +9,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 测试可以随时取消旧的——它便宜、反馈快，没必要排队等完。
+# 但 release 的构建绝对不能这样（macOS runner 排队最久，一取消就白等）。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   PYTHONIOENCODING: utf-8
 

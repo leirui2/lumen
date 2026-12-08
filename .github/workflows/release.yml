@@ -41,8 +41,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  # 用「每次 run 独立」的组名，避免连续推送时把上一轮的构建掐掉。
+  # 之前用 group: release-${{ github.ref }} + cancel-in-progress: true，
+  # 结果新 push 会立刻取消仍在排队的 macOS runner（它排队最久），
+  # 导致 macOS 产物永远出不来。发布任务宁可贵一点，也要跑完整。
+  group: release-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   # ---------------------------------------------------------------- 定版本
