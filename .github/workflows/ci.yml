@@ -27,6 +27,10 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-14]
         python: ["3.11", "3.12"]
+    # 本账户拿不到 macOS runner（实测 36 次 job 全部在 1 秒内被取消，
+    # runner_name 与 steps 均为空）。macOS 标为可选，不能因为它
+    # 就把整条 CI 判红，否则 Windows/Linux 的绿灯也被淹没。
+    continue-on-error: ${{ matrix.os == 'macos-14' }}
 
     steps:
       - uses: actions/checkout@v4

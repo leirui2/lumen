@@ -85,6 +85,10 @@ jobs:
   publish:
     name: 发布 Release
     needs: [version, build]
+    # 即使部分平台失败（例如账户拿不到 macOS runner），只要还有产物就发布。
+    # 没这条的话，一个平台失败会连带整个 release 挂掉，Windows/Linux 的包
+    # 也就白构建了。
+    if: ${{ !cancelled() && needs.version.outputs.version != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,17 +98,27 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          # 某个平台的 artifact 不存在时不要让整步失败
+          if-no-files-found: warn
 
       - name: 整理文件清单
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release
-          find artifacts -type f -exec cp -v {} release/ \;
-          echo "--- 待发布文件 ---"
-          ls -lh release/
+          if [ -d artifacts ]; then
+            find artifacts -type f -exec cp -v {} release/ \;
+          fi
+          count=$(find release -type f | wc -l)
+          echo "--- 待发布文件 ($count) ---"
+          ls -lh release/ || true
+          if [ "$count" -eq 0 ]; then
+            echo "没有任何产物，跳过发布"
+            echo "SKIP_PUBLISH=1" >> "$GITHUB_ENV"
+          fi
 
       - name: 生成校验和
+        if: env.SKIP_PUBLISH != '1'
         shell: bash
         run: |
           cd release
@@ -113,6 +127,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: 生成发布说明
+        if: env.SKIP_PUBLISH != '1'
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -156,6 +171,7 @@ jobs:
           cat notes.md
 
       - name: 创建 / 更新 Release
+        if: env.SKIP_PUBLISH != '1'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}

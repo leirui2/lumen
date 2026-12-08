@@ -52,21 +52,29 @@ jobs:
             platform: windows
             arch: x64
             target_arch: ""
+            experimental: false
           - name: macOS arm64
             os: macos-14
             platform: macos
             arch: arm64
             target_arch: arm64
+            experimental: true
           - name: macOS x64
             os: macos-14
             platform: macos
             arch: x64
             target_arch: x86_64
+            experimental: true
           - name: Linux x64
             os: ubuntu-22.04
             platform: linux
             arch: x64
             target_arch: ""
+            experimental: false
+    # macOS 标为 experimental：某些账户（如本例）拿不到 macOS runner，
+    # job 会在 1 秒内被取消（runner_name 为空、steps 为空）。
+    # 不能让这种情况挡住 Windows / Linux 的发布。
+    continue-on-error: ${{ matrix.experimental }}
 
     steps:
       - uses: actions/checkout@v4
