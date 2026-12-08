@@ -281,6 +281,33 @@ python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
 
 ---
 
+## 版本号
+
+版本号的唯一来源是 `lumen/_version.py` 的 `VERSION` + `BUILD_NUMBER`：
+
+```
+VERSION      = "0.1.0"
+BUILD_NUMBER = 16          →  对外版本号 0.1.0.16
+```
+
+CI 打包**前**会调用 `tools/stamp_version.py <版本>` 把版本写进源码，随 PYZ 编进 exe：
+
+```bash
+python tools/stamp_version.py 0.1.0.16   # 写入
+python tools/stamp_version.py --show     # 查看
+```
+
+拆分规则（末段≥4 位时当构建号）：`0.1.0.16 → ("0.1.0", 16)`，`0.2.0 → ("0.2.0", 0)`。
+
+> **踩过的坑（用户反馈"装完最新版仍显示 v0.1.0"）**，两个问题叠加，会造成**无限提示更新**：
+>
+> 1. **`build.yml` 从未把版本号写进源码。** 版本只用在产物**文件名**上，exe 内部的 `_version.py` 永远是 `0.1.0`。所以下载 `.16` 装完，关于对话框还是 `v0.1.0`。
+> 2. **`lumen/__init__.py` 里 `__version__ = VERSION`，把 `BUILD_NUMBER` 丢了。** 即使注入了版本，更新检查拿到的仍是 `0.1.0`，永远认为 `0.1.0.16` 更新 —— 装多少次都提示，死循环。
+>
+> 现在 `__version__ = version_string()`（含构建号），CI 在跑测试前就注入版本，`tests/test_version.py` 用 16 个用例锁住「注入后 `is_newer(tag, __version__)` 必须为 False」这条判据。
+
+---
+
 ## 窗口与托盘
 
 关闭按钮和最小化都**不会退出程序**，而是收进系统托盘继续运行（看图软件常见预期——用户往往只是想清掉窗口）。

@@ -96,6 +96,17 @@ jobs:
         shell: bash
         run: python tools/make_icon.py
 
+      # 必须在跑测试**之前**注入版本：否则测试里读到的还是源码里的
+      # 0.1.0，而打包出的 exe 却是另一个版本号，两边不一致。
+      # 这一步是修"装完新版仍显示 v0.1.0、无限提示更新"的关键。
+      - name: 注入版本号到源码
+        shell: bash
+        run: |
+          python tools/stamp_version.py "$LUMEN_VERSION"
+          echo "--- 注入后核对 ---"
+          python tools/stamp_version.py --show
+          python -c "import lumen; print('运行时 __version__ =', lumen.__version__)"
+
       - name: 安装 Linux GUI 依赖
         if: matrix.platform == 'linux'
         shell: bash

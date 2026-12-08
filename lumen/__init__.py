@@ -14,8 +14,14 @@ for _k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
            "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     _os.environ.setdefault(_k, "1")
 
-from ._version import VERSION as __version__          # noqa: E402
 from ._version import display_version as _dv          # noqa: E402
+from ._version import version_string as _vs           # noqa: E402
+
+# __version__ 必须是**完整**版本号（含 CI 注入的构建序号），
+# 不能只取 VERSION —— 更新检查拿它去和 release 的 tag 比较，
+# 如果这里丢掉 BUILD_NUMBER，装完新版仍是 0.1.0，
+# 会一直提示"有新版本"，陷入死循环。
+__version__ = _vs()
 
 APP_NAME = "Lumen"
 APP_DISPLAY_NAME = "Lumen 流明"
