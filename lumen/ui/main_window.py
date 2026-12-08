@@ -733,6 +733,24 @@ class MainWindow(QMainWindow):
         if self._fullscreen:
             self.showFullScreen()
 
+    def open_paths(self, paths: list) -> None:
+        """批量打开（供单实例转发、多文件拖拽等调用）。"""
+        files = [Path(p) for p in paths if Path(p).exists()]
+        if not files:
+            return
+        if len(files) == 1:
+            self.open_path(files[0])
+            return
+        parents = {f.parent for f in files}
+        if len(parents) == 1:
+            self.open_path(files[0])
+            self._notify(f"已载入 {len(files)} 个文件（同目录）")
+        else:
+            self.open_path(files[0])
+            self._notify(
+                f"收到 {len(files)} 个来自不同文件夹的文件，已打开第一个。\n"
+                "文件列表按文件夹组织，建议放在同一目录再整批浏览。")
+
     def _tray_open_file(self) -> None:
         self._restore_from_tray()
         self.open_file_dialog()
@@ -773,6 +791,13 @@ class MainWindow(QMainWindow):
         if self._tray is not None:
             self._tray.hide()
             self._tray = None
+        # 释放单实例通道，否则下次启动会撞上残留 socket
+        g = getattr(self, "_single_guard", None)
+        if g is not None:
+            try:
+                g.close()
+            except Exception:
+                pass
         self._close_source()
         self._save_geometry()
         QApplication.quit()
@@ -853,6 +878,13 @@ class MainWindow(QMainWindow):
             return
         self._close_source()
         self._save_geometry()
+        # 真正退出时释放单实例通道
+        g = getattr(self, "_single_guard", None)
+        if g is not None:
+            try:
+                g.close()
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def _restore_geometry(self) -> None:

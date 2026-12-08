@@ -143,8 +143,26 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
 
+    # ---- 单实例 --------------------------------------------------------
+    # 为什么必须做：关闭按钮会把窗口收进托盘（进程仍在），此时再点图标
+    # 若放任启动，就会出现两个托盘图标、两份内存，且各自打开的文件互不可见。
+    from .core.single_instance import SingleInstanceGuard
+
+    guard = SingleInstanceGuard()
+    if not guard.try_start():
+        # 已有实例在跑：把"要打开的文件"交给它，并让窗口到前台，然后退出。
+        if guard.notify_existing(argv):
+            return 0
+        # 极端情况：探测到实例但握手失败（对方卡死/权限问题）——
+        # 与其让用户点不开，不如允许再开一个。
+        app.processEvents()
+
     from .ui.main_window import MainWindow
     win = MainWindow()
+    # 已有实例被再次启动时：还原窗口并把新请求的文件打开
+    guard.activated.connect(win._restore_from_tray)
+    guard.filesReceived.connect(win.open_paths)
+    win._single_guard = guard          # 让退出时能清理 socket
     win.show()
 
     # 命令行 / 拖到图标上打开的文件
