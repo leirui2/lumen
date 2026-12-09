@@ -99,6 +99,23 @@ def _install_excepthook(app: QApplication) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
 
+    # --register-associations / --unregister-associations：
+    # 给安装器/脚本用的无窗口入口。注册完就退出，不启动 GUI。
+    if "--register-associations" in argv or "--unregister-associations" in argv:
+        from .core import assoc
+        if "--unregister-associations" in argv:
+            ok, errors = assoc.unregister()
+        else:
+            ok, errors = assoc.register()
+        try:
+            from .config import config_dir
+            p = config_dir() / "assoc.log"
+            p.write_text(
+                f"ok={ok}\n" + "\n".join(errors), encoding="utf-8")
+        except Exception:
+            pass
+        return 0 if ok > 0 or not errors else 1
+
     if sys.platform == "win32":
         # 让任务栏图标用的是自己的 AppUserModelID
         try:

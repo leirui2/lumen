@@ -39,7 +39,11 @@ class Settings:
         self.show_hidden: bool = False
         self.check_update_on_start: bool = True   # 启动时静默检查更新
         self.skipped_version: str = ""            # 用户选择"跳过"的版本
-        self.close_to_tray: bool = True           # 关闭按钮收进托盘
+        # 关闭窗口 = 直接退出程序。默认不要托盘：Lumen 要当"系统看图程序"
+        # 用，用户按 X 就该关掉，而不是缩到通知区让人找不到进程。
+        self.close_to_tray: bool = False
+        # 托盘图标默认不显示（同上）。开启后关闭按钮才收进托盘。
+        self.show_tray_icon: bool = False
         self.tray_hint_shown: bool = False        # 托盘提示只弹一次
 
         # ---- 大图保护 ----

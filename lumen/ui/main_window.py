@@ -161,6 +161,8 @@ class MainWindow(QMainWindow):
                                         "Ctrl+Shift+E", "把当前文件夹里所有可识别文件批量导出")
         self.act_cutout = self._act("自动抠图…", self._cutout, "Ctrl+K",
                                     "把纯色背景转成透明")
+        self.act_assoc = self._act("设为默认看图程序…", self._set_default_app,
+                                   None, "让 Lumen 成为图片 / DICOM 的默认打开方式")
 
         # 方向键也翻页（列表未拦截时生效）
         self.act_prev.setShortcuts([QKeySequence("PgUp"), QKeySequence("Left")])
@@ -200,6 +202,8 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addAction(self.act_export)
         m_file.addAction(self.act_export_all)
+        m_file.addSeparator()
+        m_file.addAction(self.act_assoc)
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
         m_view = mb.addMenu("视图(&V)")
@@ -621,6 +625,50 @@ class MainWindow(QMainWindow):
         dlg = ExportDialog(files, self)
         dlg.exec()
 
+    # ================= 文件关联（设为默认看图程序）===================
+    def _set_default_app(self) -> None:
+        """把 Lumen 关联为图片 / DICOM / RAW 的打开方式。
+
+        Windows 出于安全设计**不允许程序静默抢走"默认应用"**：
+        ``UserChoice`` 键由系统独占管理，程序写入会被拒绝并**反复弹窗**
+        （踩过这个坑，曾导致 70+ 次弹窗、用户只能重启电脑）。
+        所以这里只做安全且有效的部分：
+        1. 写扩展名 → Lumen 专属 ProgID（双击就走 Lumen，"打开方式"里也有）；
+        2. 打开「设置 → 默认应用」引导用户点一下，那一步必须由人完成。
+        """
+        from ..core import assoc
+
+        if not assoc.is_installed():
+            QMessageBox.information(
+                self, "设为默认看图程序",
+                "当前是源码运行，无法注册文件关联。\n\n"
+                "请先安装打包版（Releases 里的 setup.exe），"
+                "安装时勾选「关联图片与 DICOM 文件」即可。")
+            return
+
+        try:
+            ok, errors = assoc.register()
+        except Exception as exc:
+            QMessageBox.warning(self, "注册失败", str(exc))
+            return
+
+        if ok <= 0:
+            msg = "\n".join(errors) or "没有扩展名注册成功。"
+            QMessageBox.warning(self, "注册失败", msg)
+            return
+
+        assoc.open_default_apps()
+        QMessageBox.information(
+            self, "已注册",
+            f"已把 {ok} 种格式关联到 Lumen：\n"
+            "· 图片（JPG / PNG / BMP / WebP / TIFF / GIF / SVG …）\n"
+            "· DICOM（.dcm / .dicom / .ima）\n"
+            "· 相机 RAW（CR2 / CR3 / NEF / ARW / DNG …）\n\n"
+            "已打开「默认应用」设置页。\n\n"
+            "Windows 不允许程序静默抢占默认应用（防恶意软件的设计），"
+            "需要你在那一页点一下「Lumen 流明」→「 设为默认值」。\n\n"
+            "在此之前，双击这些文件已经会走 Lumen。")
+
     # ================= 抠图 ============================================
     def _cutout(self) -> None:
         """自动抠图：把纯色背景转成透明。
@@ -730,12 +778,15 @@ class MainWindow(QMainWindow):
 
     # ================= 系统托盘 ========================================
     def _setup_tray(self) -> None:
-        """建立托盘图标。
+        """建立托盘图标（默认关闭）。
 
-        为什么需要：最小化后窗口只剩任务栏一项，用户很容易"找不到"。
-        有托盘就能常驻通知区，点击即还原，右键有常用动作。
+        默认**不建托盘**：Lumen 要当系统看图程序用，用户按 X 就该退出，
+        而不是缩到通知区让人找不到进程、还多占一份内存。
+        需要时可在设置里开 show_tray_icon。
         """
         if self._tray is not None:
+            return
+        if not settings().get("show_tray_icon", False):
             return
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
@@ -826,7 +877,8 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
-        # 最小化 -> 收进托盘（保留在通知区，不占任务栏）
+        # 最小化只在**开了托盘**时才提示；默认没有托盘，缩到任务栏就是标准行为，
+        # 不该弹气泡打扰用户。
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized() and self._tray is not None:
                 self._notify_minimized_to_tray()
@@ -914,10 +966,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(text.replace("\n", " "), 6000)
 
     def closeEvent(self, event) -> None:
-        # 有托盘时，关闭按钮默认"收进托盘继续运行"，符合看图软件的预期
-        # （用户可能只是想清掉窗口）。要真退出用托盘菜单的"退出"或 Ctrl+Q。
+        # 默认：**点 X 直接退出程序**。Lumen 要当系统看图程序，
+        # 用户按 X 就该关掉；缩到托盘反而让人找不到进程。
+        # 想保留托盘行为可在设置里开 close_to_tray / show_tray_icon。
         if (self._tray is not None and not self._quitting
-                and settings().get("close_to_tray", True)):
+                and settings().get("close_to_tray", False)):
             event.ignore()
             self.hide()
             self._notify_minimized_to_tray()
