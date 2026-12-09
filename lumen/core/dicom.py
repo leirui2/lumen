@@ -102,6 +102,7 @@ class DicomSource(ImageSource):
         frames = int(getattr(ds, "NumberOfFrames", 1) or 1)
         bits = int(getattr(ds, "BitsAllocated", 16) or 16)
         spp = int(getattr(ds, "SamplesPerPixel", 1) or 1)
+        pixel_rep = int(getattr(ds, "PixelRepresentation", 0) or 0)
         photometric = str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2") or "MONOCHROME2")
         ts = str(getattr(ds.file_meta, "TransferSyntaxUID", "") or "")
         slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
@@ -111,6 +112,7 @@ class DicomSource(ImageSource):
         self._frames = frames
         self._bits = bits
         self._spp = spp
+        self._signed = pixel_rep == 1
         self._photometric = photometric.upper()
         self._ts = ts
         self._slope = slope
@@ -122,7 +124,10 @@ class DicomSource(ImageSource):
         self._auto_window: tuple[float, float] | None = None
         self._tag_window_ok: bool | None = None
         self._raw_span: float | None = None
-        self._cache: tuple[int, np.ndarray] | None = None
+        # 单帧缓存，键是 (index, target_w)。只缓存**降采样后的小结果**
+        # （调窗拖拽会反复要同一个 target_w），全分辨率帧绝不缓存——
+        # 一张 3072² 16bit 全帧是 18MB，缓存它等于白吃内存。
+        self._cache: tuple[tuple[int, int | None], np.ndarray] | None = None
 
         extra = {}
         for name, label in _TAG_KEYS:
@@ -157,13 +162,18 @@ class DicomSource(ImageSource):
     # ---- 像素 ----------------------------------------------------------
     def read(self, index: int = 0, target_w: int | None = None) -> np.ndarray:
         index = max(0, min(index, self._frames - 1))
-        if self._cache and self._cache[0] == index:
-            arr = self._cache[1]
-        else:
-            arr = self._read_frame(index)
-            self._cache = (index, arr)
-        if target_w:
+        key = (index, target_w)
+        if self._cache and self._cache[0] == key:
+            return self._cache[1]
+        arr = self._read_frame(index)
+        if target_w and arr.shape[1] > target_w * 1.02:
             arr = downsample(arr, target_w)
+        # 只缓存降采样结果；全帧（target_w=None）用完就丢，由 read 调用方
+        # 决定是否长期持有。这样反复调窗不会反复全帧解码，也不会驻留 18MB 全帧。
+        if target_w:
+            self._cache = (key, arr)
+        else:
+            self._cache = None
         return arr
 
     def _read_frame(self, index: int) -> np.ndarray:
@@ -201,7 +211,13 @@ class DicomSource(ImageSource):
         off = fs - total
         if off < 132:  # 头部都不够，说明判断错了（尾部还有元素）
             return None
-        dtype = np.dtype(("<" if self._little else ">") + ("u1" if bps == 1 else "u2"))
+        code = ("<" if self._little else ">")
+        if bps == 1:
+            dtype = np.dtype(code + "u1")
+        else:
+            # PixelRepresentation=1 是 signed：CT 等值域从负值开始（配合
+            # RescaleIntercept），按无符号读会整体 +32768 偏置，窗统计失真。
+            dtype = np.dtype(code + ("i2" if self._signed else "u2"))
         try:
             with open(self.path, "rb") as f:
                 f.seek(off + index * frame_bytes)
@@ -217,14 +233,12 @@ class DicomSource(ImageSource):
     def render(self, index: int = 0, target_w: int | None = None,
                center: float | None = None, width: float | None = None,
                invert: bool | None = None) -> np.ndarray:
-        arr = self.read(index, None)
-
         if self._photometric.startswith("MONOCHROME"):
-            # 大图先降采样再做窗运算：3072² 降到 1835 宽只剩 36% 像素，
-            # 窗口计算量同步下降，视觉上无差别（窗是逐像素线性映射）。
-            work = arr
-            if target_w and arr.shape[1] > target_w * 1.05:
-                work = downsample(arr, target_w)
+            # 先按 target_w 拿到（可能已缓存的）降采样数组，再做窗运算：
+            # 3072² 降到 1835 宽只剩 36% 像素，窗口计算量同步下降，视觉上
+            # 无差别（窗是逐像素线性映射）。调窗拖拽时 read() 命中缓存，
+            # 不再反复全帧解码 + 降采样，只重算 LUT gather。
+            work = self.read(index, target_w)
 
             c, w = self._resolve_window(center, width, work)
             do_invert = (self._photometric == "MONOCHROME1") if invert is None else invert
@@ -239,6 +253,8 @@ class DicomSource(ImageSource):
                 out = downsample(out, target_w)
             return out
 
+        # 彩色（非 MONOCHROME，如 RGB 内镜）：保持先归一化再降采样的语义
+        arr = self.read(index, None)
         out = auto_normalize(arr)
         if target_w:
             out = downsample(out, target_w)

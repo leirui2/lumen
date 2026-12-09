@@ -176,6 +176,21 @@ def test_window_lut_invert():
     assert window_int(a, 1000, 100)[0, 0] == 255 - window_int(a, 1000, 100, invert=True)[0, 0]
 
 
+def test_window_int_signed_matches_float_path():
+    """int16 查表窗口必须与 float 路径一致（含负值区间）。"""
+    from lumen.core.convert import apply_window, window_int
+    a = (np.arange(65536, dtype=np.int32) - 32768).astype(np.int16).reshape(256, 256)
+    for c, w in ((0, 400), (40, 400), (1500, 3000), (-500, 1000)):
+        lut = window_int(a, c, w)
+        ref = apply_window(a, c, w)
+        assert lut.dtype == np.uint8
+        assert int(np.abs(lut.astype(int) - ref.astype(int)).max()) <= 1
+    # 负值像素不能因为查表偏移而出界
+    neg = np.array([[-32768, -1000, 0, 3000]], dtype=np.int16)
+    out = window_int(neg, 0, 400)
+    assert out[0, 0] == 0 and out[0, 3] == 255
+
+
 def test_bad_tag_window_is_rejected():
     """工业 DR 常见错误窗：WC/WW 远大于数据跨度，必须回退到自动窗。
 
@@ -194,6 +209,95 @@ def test_bad_tag_window_is_rejected():
             assert w < 20000, f"应回退到自动窗，实际 width={w}"
             out = src.render(0, 400)
             assert out.max() > 200, "自动窗后应当亮起来"
+    finally:
+        p.unlink(missing_ok=True)
+        try:
+            tmp_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _write_dicom_signed(path, frames: int = 1):
+    """写一个 PixelRepresentation=1 的有符号 DICOM（值域含负值）。"""
+    import pydicom
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+    rows = cols = 256
+    vol = (np.arange(frames * rows * cols, dtype=np.int32) - 32768).astype(np.int16).reshape(frames, rows, cols)
+
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\0" * 128)
+    ds.SOPClassUID = meta.MediaStorageSOPClassUID
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.Modality = "CT"
+    ds.Rows, ds.Columns = rows, cols
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.BitsAllocated = 16
+    ds.BitsStored = 16
+    ds.HighBit = 15
+    ds.PixelRepresentation = 1
+    ds.RescaleSlope = 1.0
+    ds.RescaleIntercept = -1024.0
+    ds.NumberOfFrames = frames
+    ds.PixelData = vol.tobytes()
+    ds.save_as(str(path), enforce_file_format=True)
+
+
+def test_dicom_signed_pixels_read_correct():
+    """PixelRepresentation=1 必须按有符号读，不能整体 +32768 偏置。
+
+    若误按无符号读：负值区间被映射到 32768..65535，配合 RescaleIntercept
+    后 HU 值整体错位，窗统计全错。
+    """
+    tmp_dir = SAMPLES / "_tmp_dcm_signed"
+    tmp_dir.mkdir(exist_ok=True)
+    p = tmp_dir / "signed.dcm"
+    try:
+        _write_dicom_signed(p)
+        from lumen.core.registry import open_source as _open
+        with _open(p) as src:
+            raw = src.read(0, None)
+            assert raw.dtype == np.int16, f"应读成 int16，实际 {raw.dtype}"
+            # 源第一个像素是 -32768，必须原样回来，而非 32768
+            assert int(raw[0, 0]) == -32768, f"有符号值被偏置: {raw[0, 0]}"
+            out = src.render(0, 400)
+            assert out.dtype == np.uint8 and out.max() > 200, "有符号 CT 应正常出图"
+    finally:
+        p.unlink(missing_ok=True)
+        try:
+            tmp_dir.rmdir()
+        except OSError:
+            pass
+
+
+def test_dicom_frame_cache_never_holds_full_frame():
+    """缓存只保留降采样结果，全帧（target_w=None）读完即弃。
+
+    一张 256² int16 全帧 128KB，多次 read(None) 不能驻留；read(target_w)
+    应当命中缓存而非重复解码。
+    """
+    tmp_dir = SAMPLES / "_tmp_dcm_cache"
+    tmp_dir.mkdir(exist_ok=True)
+    p = tmp_dir / "signed.dcm"
+    try:
+        _write_dicom_signed(p, frames=1)
+        from lumen.core.registry import open_source as _open
+        with _open(p) as src:
+            _ = src.read(0, None)
+            assert src._cache is None, "全帧读后不应进缓存"
+            small = src.read(0, 128)
+            assert src._cache is not None and src._cache[0] == (0, 128), "降采样结果应缓存"
+            cached = src.read(0, 128)
+            assert cached is src._cache[1], "同 target_w 应命中同一缓存对象"
+            # 换一个 target_w 不命中旧缓存
+            other = src.read(0, 64)
+            assert other is not small
+            assert src._cache[0] == (0, 64)
     finally:
         p.unlink(missing_ok=True)
         try:

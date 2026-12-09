@@ -664,7 +664,13 @@ python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shot
 
 ## 下一阶段
 
-- **M2**：mipmap 金字塔 + 磁盘缩略图缓存（SQLite + WebP），十万张目录秒开；ICC 色彩管理
-- **M3**：DICOM 序列播放、VOI LUT、伪彩、测量（长度/角度/ROI 统计）
-- **M4**：RAW demosaic 选项、白平衡/曝光调整、导出 TIFF/JPEG
-- **M5**：Nuitka 打包单 exe + 文件关联 + 设置持久化
+路线图与优先级统一维护在 **[doc/development-plan.md](doc/development-plan.md)**（那边有状态、验收标准和排期，避免这里和实际脱节）。
+
+当前排在最前面的四项：
+
+- **P0**：DICOM 压缩语法内置解码（装 exe 的用户没有 pip，J2K 图现在打不开）
+- **P0**：多帧序列播放与预读
+- **P1**：测量工具（长度/角度/ROI 统计，按 PixelSpacing 换算物理单位）
+- **P1**：VOI LUT / 伪彩
+
+改代码前请先读 **[doc/notes.md](doc/notes.md)**——每个坑都对应一次真实故障。

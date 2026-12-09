@@ -91,8 +91,15 @@ def _window_lut(lo: float, hi: float, invert: bool, dtype: np.dtype) -> np.ndarr
         return lut
     if hi <= lo:
         hi = lo + 1.0
-    maxv = 65535 if dtype.itemsize == 2 else 255
-    table = np.arange(maxv + 1, dtype=np.float32)
+    if dtype == np.int16:
+        # 表下标 i 是 int16 值 v 的 uint16 视图（二进制补码重解释 = v mod 65536）。
+        # 因此 table[i] 必须还原出 v：i < 32768 时 v=i，否则 v=i-65536。
+        # 这样 gather 时用 a.view(np.uint16)（零拷贝）就能正确索引负值。
+        table = np.arange(65536, dtype=np.float32)
+        table[32768:] -= 65536.0
+    else:
+        maxv = 65535 if dtype.itemsize == 2 else 255
+        table = np.arange(maxv + 1, dtype=np.float32)
     table = (table - lo) * (255.0 / (hi - lo))
     lut = np.clip(table, 0, 255).astype(np.uint8)
     if invert:
@@ -118,7 +125,12 @@ def window_int(arr: np.ndarray, center: float, width: float, invert: bool = Fals
     if a.dtype == np.uint16:
         lut = _window_lut(lo, hi, invert, a.dtype)
         return lut[a]
-    # uint8 / int16：走 float 路径更省事，量也小
+    if a.dtype == np.int16:
+        # 有符号走 uint16 视图（二进制补码重解释，零拷贝），
+        # 表已按"下标 = uint16 视图"建好，负值也能正确索引。
+        lut = _window_lut(lo, hi, invert, a.dtype)
+        return lut[a.view(np.uint16)]
+    # uint8：走 float 路径更省事，量也小
     return apply_window(a, center, width, invert)
 
 
