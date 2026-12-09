@@ -361,6 +361,62 @@ macOS runner 排队最久，每次新 run 一来就被取消，导致 macOS job 
 
 `Get-Content file.py` 在中文 Windows 上默认按 ANSI 解码，中文注释全变乱码（`鐗堟湰鍙风殑...`）。用 `Get-Content -Encoding UTF8`，或直接用 read 工具。
 
+### 8.6 🔴 性能归因必须先排除"一次性 import 成本"
+
+**教训**：我曾断言"`open_source` 要 597ms，元数据缓存省不了"，据此提了个
+"跳过 DicomSource 构造"的优化方向。**结论是错的**。
+
+实测拆解：
+
+```
+import pydicom                564 ms   ← 一次性，被我算进了 open_source
+dcmread(stop_before_pixels)  1.2–2.2 ms
+open_source（第二次起）      2.1 ms
+```
+
+**为什么错**：我在一个新进程里第一次调 `open_source`，把 `import pydicom`
+的时间算进去了。Python 的 import 是惰性的——第一次引用某个模块才加载。
+凡是"第一次调用特别慢、第二次就快了"的性能数据，都要先怀疑 import。
+
+**怎么避免**：
+- 测任何函数前先 warm up 一次，把 import 成本排除；
+- 或在计时前后都打印 `sys.modules` 差集。
+
+### 8.7 🔴 换一条技术路线前，先在真实数据上验证收益
+
+本轮我为"加速 DICOM 降采样"试了三条路线，**全部实测否决**：
+
+| 方案 | 实测 | 结论 |
+|---|---:|---|
+| mmap + stride 抽样 | 局部 9.4ms（比 16ms 快），**整流程 26.9ms**（慢 60%） | stride 抽样跨页读 → 磁盘 I/O 变随机；且行/列步长不同导致形状畸形 (1024, 1003) |
+| 整数盒平均（避开 float32） | **57.5ms**（比现状 9ms 慢 6 倍） | numpy 的 uint32 归约不优化 |
+| 逐行 seek 只读需要的行 | 14.7ms（1024 次系统调用） | 比读全帧还慢 |
+
+**教训**：微基准（只测一个函数）会骗人。**必须测完整链路**——
+mmap 在微基准里快 1.7 倍，整流程却慢 60%。微基准只用来"排除明显更差的"，
+不作为采纳依据。
+
+### 8.8 🔴 多线程 + SQLite：连接必须每线程独立
+
+缩略图放到 `QThreadPool` 后发现 `cache.py` 用的是**全局单连接 +
+`check_same_thread=False`**。这在单线程下没问题，多线程下：
+
+- SQLite 连接内部有事务状态，跨线程共享会偶发 `database is locked`；
+- WAL 模式下多个写者共用一个连接，锁竞争下超时概率明显升高。
+
+**修法**：按 `threading.get_ident()` 分连接，每个线程懒加载自己的。
+连接本身很轻（打开一个文件），开销可忽略。实测 4 线程 × 30 次读写零错误。
+
+### 8.9 🔴 Qt 跨线程的三条铁律
+
+缩略图后台化的规则（`lumen/ui/file_panel.py`）：
+
+1. **worker 线程不许碰任何 QWidget/QPixmap**。`QPixmap` 必须在 GUI 线程创建
+   （不是"应该"，是 Qt 的硬要求）。
+2. **结果通过信号回 GUI 线程**再转成图标。用 `QueuedConnection` 明确跨线程。
+3. **序号（generation）防过期覆盖**。切目录后旧任务仍会陆续回来，
+   不挡掉就会把上一个目录的缩略图贴到新列表上。
+
 ---
 
 ## 9. 改动前自查清单
