@@ -102,7 +102,6 @@ class ExportDialog(QDialog):
             self.cb_fmt.addItem(label, key)
         self.cb_fmt.currentIndexChanged.connect(self._sync_depth_choices)
         form.addRow("格式", self.cb_fmt)
-
         self.cb_depth = QComboBox()
         form.addRow("位深", self.cb_depth)
 
@@ -178,11 +177,41 @@ class ExportDialog(QDialog):
         self.chk_frames.setChecked(True)
         root.addWidget(self.chk_frames)
 
+        # --- 抠图 ---
+        g_cut = QGroupBox("自动抠图（纯色背景转透明）")
+        form3 = QFormLayout(g_cut)
+        self.chk_cutout = QCheckBox("启用抠图")
+        self.chk_cutout.setChecked(False)
+        self.chk_cutout.toggled.connect(self._sync_cutout_state)
+        form3.addRow("", self.chk_cutout)
+
+        self.sp_cut_tol = QSpinBox()
+        self.sp_cut_tol.setRange(0, 255)
+        self.sp_cut_tol.setValue(24)
+        self.sp_cut_tol.setSuffix(" / 255")
+        form3.addRow("容差", self.sp_cut_tol)
+
+        self.sp_cut_feather = QSpinBox()
+        self.sp_cut_feather.setRange(0, 64)
+        self.sp_cut_feather.setValue(1)
+        self.sp_cut_feather.setSuffix(" px")
+        form3.addRow("边缘羽化", self.sp_cut_feather)
+
+        self.chk_cut_crop = QCheckBox("裁掉透明边")
+        self.chk_cut_crop.setChecked(False)
+        form3.addRow("", self.chk_cut_crop)
+        root.addWidget(g_cut)
+        self.g_cut = g_cut
+
         # --- 提示 ---
+        # 必须在抠图组之后创建：_sync_cutout_state() 会调 _update_summary()，
+        # 而后者要写 lbl_note。
         self.lbl_note = QLabel()
         self.lbl_note.setWordWrap(True)
         self.lbl_note.setObjectName("hint")
         root.addWidget(self.lbl_note)
+
+        self._sync_cutout_state()
 
         # --- 进度 ---
         self.bar = QProgressBar()
@@ -232,6 +261,7 @@ class ExportDialog(QDialog):
             self.cb_depth.setCurrentIndex(0)
         self.cb_depth.blockSignals(False)
         self._sync_quality_state()
+        self._sync_cutout_state()
         self._update_summary()
 
     def _sync_quality_state(self) -> None:
@@ -242,6 +272,19 @@ class ExportDialog(QDialog):
         naming = self.cb_naming.currentData()
         self.ed_prefix.setEnabled(naming == "prefix")
         self.sp_start.setEnabled(naming != "original")
+
+    def _sync_cutout_state(self) -> None:
+        """抠图需要 alpha 通道，只有 PNG / TIFF / WebP 支持。"""
+        on = self.chk_cutout.isChecked()
+        self.sp_cut_tol.setEnabled(on)
+        self.sp_cut_feather.setEnabled(on)
+        self.chk_cut_crop.setEnabled(on)
+        if on and self._current_fmt() not in ("png", "tiff", "webp"):
+            self.lbl_note.setText(
+                "抠图需要 alpha 通道，当前格式不支持。\n"
+                "请改选 PNG / TIFF / WebP。")
+        else:
+            self._update_summary()
 
     def _options(self) -> ExportOptions:
         fmt = self._current_fmt()
@@ -258,6 +301,11 @@ class ExportDialog(QDialog):
             on_exists=self.cb_exists.currentData() or "rename",
             window_mode=self.cb_window.currentData() or "auto",
             expand_frames=self.chk_frames.isChecked(),
+            cutout=self.chk_cutout.isChecked(),
+            cutout_tolerance=int(self.sp_cut_tol.value()),
+            cutout_edge_only=True,
+            cutout_feather=int(self.sp_cut_feather.value()),
+            cutout_crop=self.chk_cut_crop.isChecked(),
         )
 
     def _update_summary(self) -> None:
@@ -282,6 +330,10 @@ class ExportDialog(QDialog):
             lines.append("若怕失真，请改选 PNG 或 TIFF。")
         if opts.fmt in ("png", "tiff"):
             lines.append("无损压缩，画质零损失。")
+        if opts.cutout:
+            lines.append(f"已启用抠图：容差 {opts.cutout_tolerance}/255，"
+                         f"羽化 {opts.cutout_feather}px，"
+                         "只去掉与图像边缘连通的纯色背景。")
         self.lbl_note.setText("\n".join(lines))
 
     # ---------------- 动作 ----------------
@@ -325,7 +377,8 @@ class ExportDialog(QDialog):
         for w in (self.cb_fmt, self.cb_depth, self.cb_naming, self.cb_exists,
                   self.cb_window, self.ed_out, self.ed_prefix, self.sp_max,
                   self.sp_quality, self.sp_start, self.rb_orig, self.rb_max,
-                  self.chk_frames):
+                  self.chk_frames, self.chk_cutout, self.sp_cut_tol,
+                  self.sp_cut_feather, self.chk_cut_crop):
             w.setEnabled(False)
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("中止")
@@ -354,11 +407,13 @@ class ExportDialog(QDialog):
         for w in (self.cb_fmt, self.cb_depth, self.cb_naming, self.cb_exists,
                   self.cb_window, self.ed_out, self.ed_prefix, self.sp_max,
                   self.sp_quality, self.sp_start, self.rb_orig, self.rb_max,
-                  self.chk_frames):
+                  self.chk_frames, self.chk_cutout, self.sp_cut_tol,
+                  self.sp_cut_feather, self.chk_cut_crop):
             w.setEnabled(True)
         self.ed_prefix.setEnabled(self.cb_naming.currentData() == "prefix")
         self.sp_start.setEnabled(self.cb_naming.currentData() != "original")
         self.sp_max.setEnabled(not self.rb_orig.isChecked())
+        self._sync_cutout_state()
         self._sync_quality_state()
         self.g_win.setVisible(self._has_dicom)
 

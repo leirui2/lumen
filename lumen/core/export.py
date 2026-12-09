@@ -63,6 +63,10 @@ ON_EXISTS_LABELS = {
 
 MAX_DEPTH_NOTE = "16bit 只有 PNG / TIFF 能存，JPEG/BMP/WebP 会被拒绝。"
 
+# 支持抠图的格式：必须能存 alpha 通道
+CUTOUT_FORMATS = {"png", "tiff", "webp"}
+CUTOUT_NOTE = "抠图需要 alpha 通道，只有 PNG / TIFF / WebP 支持。"
+
 
 @dataclass
 class ExportOptions:
@@ -78,6 +82,12 @@ class ExportOptions:
     locked_window: tuple[float, float] | None = None
     expand_frames: bool = True   # 多帧 DICOM 展开成多张
     threads: int = 0             # 0 = 自动
+    # ---- 抠图 ----
+    cutout: bool = False         # 导出前把纯色背景转透明
+    cutout_tolerance: int = 24
+    cutout_edge_only: bool = True
+    cutout_feather: int = 1
+    cutout_crop: bool = False    # 裁掉透明边
 
     def validate(self) -> None:
         if self.fmt not in FORMATS:
@@ -95,6 +105,13 @@ class ExportOptions:
             raise LumenError(f"未知窗策略：{self.window_mode}")
         if self.window_mode == "locked" and self.locked_window is None:
             raise LumenError("锁定窗模式需要提供 (center, width)")
+        if self.cutout:
+            if self.fmt not in CUTOUT_FORMATS:
+                raise LumenError(CUTOUT_NOTE)
+            if self.depth != 8:
+                raise LumenError(
+                    "抠图是显示语义（按颜色判定背景），只支持 8bit 导出。\n"
+                    "16bit 请先关掉抠图，或改用 8bit PNG。")
 
     def effective_threads(self) -> int:
         if self.threads > 0:
@@ -191,13 +208,35 @@ def _source_to_array(
                 else np.clip(arr, 0, 255).astype(np.uint8)
         else:
             out = src.render(frame, target_w)
-        return out if out.dtype == np.uint8 else out.astype(np.uint8)
+        out = out if out.dtype == np.uint8 else out.astype(np.uint8)
+        if opts.cutout:
+            out = _apply_cutout(out, opts)
+        return out
 
     arr = src.read(frame, target_w)
     if arr.dtype != np.uint8:
         from .convert import auto_normalize
         arr = auto_normalize(arr)
+    if opts.cutout:
+        arr = _apply_cutout(arr, opts)
     return arr
+
+
+def _apply_cutout(arr: np.ndarray, opts: ExportOptions) -> np.ndarray:
+    """把纯色背景转成透明，返回 RGBA。"""
+    from .cutout import CutoutOptions, crop_to_content, remove_background
+
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, :3]
+    res = remove_background(arr, CutoutOptions(
+        tolerance=int(opts.cutout_tolerance),
+        edge_only=bool(opts.cutout_edge_only),
+        feather=int(opts.cutout_feather),
+    ))
+    out = res.rgba
+    if opts.cutout_crop:
+        out = crop_to_content(out)
+    return out
 
 
 def _save(path: Path, arr: np.ndarray, opts: ExportOptions) -> int:
@@ -220,15 +259,23 @@ def _save(path: Path, arr: np.ndarray, opts: ExportOptions) -> int:
         if im.mode != "I;16":
             im = Image.fromarray(a.astype(np.uint16), mode="I;16")
     elif a.dtype == np.uint8:
-        im = Image.fromarray(a)
+        if a.ndim == 3 and a.shape[2] == 4:
+            im = Image.fromarray(a, "RGBA")
+        elif a.ndim == 3 and a.shape[2] == 3:
+            im = Image.fromarray(a, "RGB")
+        else:
+            im = Image.fromarray(a)
     else:
         raise LumenError(f"无法写出 dtype={a.dtype} 的数组")
 
     kwargs: dict = {}
     if opts.fmt == "jpeg":
         kwargs.update(quality=int(opts.quality), subsampling=0)
-        if im.mode in ("RGBA", "LA", "P", "I;16", "I"):
-            im = im.convert("RGB" if im.mode in ("RGBA", "P") else "L")
+        # JPEG 没有 alpha 通道
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGB")
+        elif im.mode in ("I;16", "I"):
+            im = im.convert("L")
     elif opts.fmt == "webp":
         kwargs.update(quality=int(opts.quality))
         if im.mode.startswith("I"):
@@ -236,8 +283,11 @@ def _save(path: Path, arr: np.ndarray, opts: ExportOptions) -> int:
     elif opts.fmt == "tiff":
         kwargs.update(compression="tiff_lzw")
     elif opts.fmt == "bmp":
+        # BMP 没有 alpha 通道
         if im.mode.startswith("I"):
             im = im.convert("L")
+        elif im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGB")
 
     path.parent.mkdir(parents=True, exist_ok=True)
     im.save(str(path), format=fmt, **kwargs)

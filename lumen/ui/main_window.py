@@ -159,6 +159,8 @@ class MainWindow(QMainWindow):
                                     "Ctrl+E", "导出当前显示的这一张")
         self.act_export_all = self._act("批量导出文件夹…", lambda: self._export(scope="folder"),
                                         "Ctrl+Shift+E", "把当前文件夹里所有可识别文件批量导出")
+        self.act_cutout = self._act("自动抠图…", self._cutout, "Ctrl+K",
+                                    "把纯色背景转成透明")
 
         # 方向键也翻页（列表未拦截时生效）
         self.act_prev.setShortcuts([QKeySequence("PgUp"), QKeySequence("Left")])
@@ -211,6 +213,8 @@ class MainWindow(QMainWindow):
         m_view.addAction(self.act_checker)
         m_view.addAction(self.act_icc)
         m_view.addAction(self.act_win_reset)
+        m_view.addSeparator()
+        m_view.addAction(self.act_cutout)
         m_frame = mb.addMenu("序列(&S)")
         m_frame.addAction(self.act_prev_frame)
         m_frame.addAction(self.act_next_frame)
@@ -615,6 +619,48 @@ class MainWindow(QMainWindow):
                 return
 
         dlg = ExportDialog(files, self)
+        dlg.exec()
+
+    # ================= 抠图 ============================================
+    def _cutout(self) -> None:
+        """自动抠图：把纯色背景转成透明。
+
+        取的是**原始全分辨率像素**，不是屏幕上降采样过的 —— 抠图要在
+        原始数据上做边界判定，缩放后的像素会让容差失去意义。
+        """
+        from .cutout_dialog import CutoutDialog
+
+        if not self._source or not self._meta:
+            QMessageBox.information(self, "自动抠图", "请先打开一张位图。")
+            return
+        if self._meta.channels not in (1, 3, 4):
+            QMessageBox.information(
+                self, "自动抠图",
+                f"当前是 {self._meta.format}（{self._meta.channels} 通道），"
+                "只有位图（灰度 / RGB / RGBA）能做纯色背景抠图。")
+            return
+
+        try:
+            # 位深不是 8bit 的先归一化到 8bit：抠图是显示语义
+            arr = self._source.read(self._frame, None)
+        except Exception as exc:
+            QMessageBox.warning(self, "无法读取像素", str(exc))
+            return
+
+        import numpy as np
+        from ..core.convert import auto_normalize
+        if arr.dtype != np.uint8:
+            arr = auto_normalize(arr)
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            arr = arr[:, :, 0]
+        if arr.ndim != 2 and arr.ndim != 3:
+            QMessageBox.information(self, "自动抠图", "这张图的通道数不支持抠图。")
+            return
+
+        dlg = CutoutDialog(np.ascontiguousarray(arr), self,
+                            self._meta.path.name)
         dlg.exec()
 
     def _on_scale(self, pct: float) -> None:

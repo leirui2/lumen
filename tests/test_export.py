@@ -216,6 +216,63 @@ def test_export_batch_reports_failures(tmp_path):
     assert rep.items[0].message
 
 
+# ---------------------------------------------------------------- 抠图 ----
+def _cutout_src(tmp_path):
+    """白底 + 深色物体的 PNG。"""
+    from PIL import Image
+    a = np.zeros((200, 200, 3), np.uint8)
+    a[:, :] = (250, 250, 250)
+    a[60:140, 60:140] = (30, 40, 60)
+    p = tmp_path / "obj.png"
+    Image.fromarray(a).save(p)
+    return p
+
+
+def test_export_with_cutout_produces_rgba(tmp_path):
+    src = _cutout_src(tmp_path)
+    out = tmp_path / "out"
+    rep = export_files([src], out, _opts(fmt="png", depth=8, cutout=True))
+    assert rep.ok_count == 1, rep.failures()
+    from PIL import Image
+    with Image.open(rep.items[0].out) as im:
+        assert im.mode == "RGBA"
+        arr = np.asarray(im)
+    transparent = np.count_nonzero(arr[:, :, 3] == 0) / arr[:, :, 3].size
+    assert transparent > 0.5, f"透明像素太少: {transparent:.1%}"
+
+
+def test_export_without_cutout_stays_rgb(tmp_path):
+    src = _cutout_src(tmp_path)
+    out = tmp_path / "out"
+    rep = export_files([src], out, _opts(fmt="png", depth=8))
+    from PIL import Image
+    with Image.open(rep.items[0].out) as im:
+        assert im.mode in ("RGB", "L"), f"未抠图不该有 alpha: {im.mode}"
+
+
+def test_export_cutout_with_crop(tmp_path):
+    src = _cutout_src(tmp_path)
+    out = tmp_path / "out"
+    rep = export_files([src], out, _opts(fmt="png", depth=8, cutout=True,
+                                         cutout_crop=True))
+    from PIL import Image
+    with Image.open(rep.items[0].out) as im:
+        w, h = im.size
+    # 物体本身是 80x80（60:140）；羽化 1px 会让边缘半透明，
+    # 裁剪时透明边界外扩几个像素，所以略大于 80。
+    assert 80 <= w <= 92 and 80 <= h <= 92, f"裁剪后尺寸异常: {w}x{h}"
+
+
+@pytest.mark.parametrize("fmt,depth", [
+    ("jpeg", 8),      # JPEG 无 alpha 通道
+    ("bmp", 8),       # BMP 无 alpha 通道
+    ("png", 16),      # 16bit 不做抠图（显示语义）
+])
+def test_export_cutout_rejects_unsupported(fmt, depth):
+    with pytest.raises(LumenError):
+        _opts(fmt=fmt, depth=depth, cutout=True).validate()
+
+
 def test_progress_callback(tmp_path):
     srcs = [_need("bitmap/photo_1500x1000.png"), _need("dcm/ct_single_512.dcm")]
     seen = []
