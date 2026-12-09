@@ -605,6 +605,26 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 
 缓存键是 `路径 + mtime + size`，文件被覆盖自动失效。存 JSON 而非 pickle —— pickle 反序列化任意文件不安全，而这个库要读用户传进来的目录。
 
+### 缩略图在后台线程生成
+
+冷缓存下每张缩略图要 21ms（3072² 的 DICOM），几百张图的目录**要卡几秒**。所以缩略图生成放在 `QThreadPool` 里跑：
+
+- **worker 线程只做纯计算**（numpy 解码 + SQLite 读写），**不碰任何 QWidget/QPixmap**；
+- 所有 Qt 对象操作（`QPixmap` / `setIcon`）**只在 GUI 线程**；
+- **generation 序号**防止把上一个目录的缩略图贴到新列表上；
+- SQLite **每线程独立连接**（见下）。
+
+实测（冷缓存，20 张 3072² DICOM）：
+
+| 指标 | 改造前 | 改造后 |
+|---|---:|---:|
+| GUI 线程单次事件处理 p95 | 阻塞整个生成期 | **11.1 ms**（< 16ms 帧预算） |
+| 缩略图工作线程数 | 0（UI 线程） | 4 |
+
+> **SQLite 必须每线程独立连接**。原来是全局单连接 + `check_same_thread=False`，看起来能跨线程用，但连接内部有事务状态，跨线程共享在 WAL 模式下会偶发 `database is locked`。现在按 `threading.get_ident()` 分连接。
+
+`tests/test_thumbnail_worker.py` 锁住这几条：worker 不碰 Qt 对象、QPixmap 只在 GUI 线程创建、generation 防过期覆盖、每线程独立连接、并发读写无错、GUI 不被阻塞。
+
 ---
 
 ## 安装与运行

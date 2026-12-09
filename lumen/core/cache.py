@@ -54,29 +54,38 @@ CREATE INDEX IF NOT EXISTS idx_thumb_path ON thumb_cache(path);
 """
 
 _lock = threading.RLock()
-_conn: sqlite3.Connection | None = None
+# 🔴 **每线程独立连接**。
+# 之前是全局单连接 + check_same_thread=False，看起来能跨线程用，但：
+#   - SQLite 连接内部有事务状态，跨线程共享会偶发 "database is locked"；
+#   - WAL 模式下多个写者共用一个连接，锁竞争下超时概率明显升高。
+# 缩略图现在跑在 2–4 个 worker 线程上，所以必须线程隔离。
+# 连接本身很轻（打开一个文件），每线程一个的开销可以忽略。
+_conns: dict[int, sqlite3.Connection] = {}
 _db_path: Path | None = None
 
 MAX_ROWS = 60_000          # 超过就按创建时间清老的，避免无限增长
 
 
 def _connect(db_path: Path | None = None) -> sqlite3.Connection | None:
-    global _conn, _db_path
+    global _db_path
+    tid = threading.get_ident()
     with _lock:
-        if _conn is not None:
-            return _conn
+        conn = _conns.get(tid)
+        if conn is not None:
+            return conn
         try:
             if db_path is None:
                 from ..config import cache_dir
                 db_path = cache_dir() / "index.db"
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(db_path), timeout=5,
-                                   check_same_thread=False)
+            conn = sqlite3.connect(str(db_path), timeout=15,
+                                   check_same_thread=True)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=15000")
             conn.executescript(_SCHEMA)
             conn.commit()
-            _conn = conn
+            _conns[tid] = conn
             _db_path = db_path
             return conn
         except Exception:
@@ -85,14 +94,14 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection | None:
 
 
 def close() -> None:
-    global _conn, _db_path
+    global _db_path
     with _lock:
-        if _conn is not None:
+        for conn in list(_conns.values()):
             try:
-                _conn.close()
+                conn.close()
             except Exception:
                 pass
-        _conn = None
+        _conns.clear()
         _db_path = None
 
 
