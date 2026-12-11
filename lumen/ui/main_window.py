@@ -159,8 +159,8 @@ class MainWindow(QMainWindow):
                                     "Ctrl+E", "导出当前显示的这一张")
         self.act_export_all = self._act("批量导出文件夹…", lambda: self._export(scope="folder"),
                                         "Ctrl+Shift+E", "把当前文件夹里所有可识别文件批量导出")
-        self.act_cutout = self._act("自动抠图…", self._cutout, "Ctrl+K",
-                                    "把纯色背景转成透明")
+        self.act_cutout = self._act("抠图编辑器…", self._cutout, "Ctrl+K",
+                                    "自动抠纯色背景 + 手工修边")
         self.act_assoc = self._act("设为默认看图程序…", self._set_default_app,
                                    None, "让 Lumen 成为图片 / DICOM 的默认打开方式")
         self.act_settings = self._act("设置…", self._open_settings, None,
@@ -685,7 +685,7 @@ class MainWindow(QMainWindow):
 
     # ================= 抠图 ============================================
     def _cutout(self) -> None:
-        """自动抠图：把纯色背景转成透明。
+        """抠图编辑器：自动抠纯色背景 + 手工修边。
 
         取的是**原始全分辨率像素**，不是屏幕上降采样过的 —— 抠图要在
         原始数据上做边界判定，缩放后的像素会让容差失去意义。
