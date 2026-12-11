@@ -347,6 +347,71 @@ def main(argv=None):
 
 **修法**：生成 `%TEMP%\lumen_update.bat`，轮询主进程 PID 直到退出，再 `start` 安装包，最后自删。
 
+### 6.5 🔴 「检查更新」弹框闪一下就没了 —— 三个 Qt 线程坑叠加
+
+**症状**（用户反馈）：点「检查更新」弹个框瞬间消失，之后整个 Lumen 点不了。
+
+**根因是三处叠加**（都实测复现过）：
+
+| # | 写法 | 后果 |
+|---|---|---|
+| a | `thread.started.connect(self._worker.run)` | `run` 是普通 Python 方法**不是 Qt 槽**，`started` 信号在 **GUI 线程**被处理 → 网络请求在 GUI 线程同步跑，界面卡死 |
+| b | `_stop_thread()` 里 `thread.wait(3000)` | GUI 线程在等一个**从没启动**的线程 → `QThread: wait: Thread tried to wait on itself` |
+| c | `QThread` 没有 parent，`self._thread = None` 后被 GC | 线程还在跑但对象被回收 → `QThread: Destroyed while thread is still running` → **进程崩溃** |
+
+三者的组合效果 = 弹框闪一下 + 进程崩在 Qt 的线程清理里 → 主界面卡死。
+
+**修法**：
+
+```python
+self._thread = QThread(self)              # c: 必须有 parent
+self._worker = _CheckWorker()             # 不能有 parent（已 moveToThread）
+self._worker.moveToThread(self._thread)
+QMetaObject.invokeMethod(self._worker, "start",
+                          Qt.ConnectionType.QueuedConnection)
+```
+
+**收尾只 quit 不 wait**：
+
+```python
+def _request_quit(self):
+    t = self._thread
+    if t is not None:
+        t.quit()          # 只请求事件循环退出，不阻塞 GUI 线程
+```
+
+对象回收交给 `thread.finished` 信号 → `_on_thread_finished` 里 `deleteLater`。
+
+> **触发 worker 的三种写法，只有一种能用**：
+> | 写法 | 结果 |
+> |---|---|
+> | `thread.started.connect(worker.run)` | 在 GUI 线程执行（run 不是槽） |
+> | `QTimer.singleShot(0, worker.run)` | `Cannot create children for a parent that is in a different thread` |
+> | `QTimer(worker)` 实例 | 同上（parent 线程归属错乱） |
+> | **`QMetaObject.invokeMethod(worker, "start", QueuedConnection)`** | ✅ 正确 |
+
+**验证**：`build/verify_update_dialog.py` —— 打包版打开对话框 → 正常显示「发现新版本 0.1.0.26」，零 Qt 警告，GUI 线程单次事件处理 2.60ms。
+
+### 6.6 🔴 GitHub 加速镜像的 URL 格式
+
+**多数镜像是 `前缀 + 完整原始 URL`，不是 `前缀 + 路径`。**
+
+实测同一个 60MB 文件：
+
+```
+https://gh-proxy.com/https://github.com/...   → 正常
+https://gh-proxy.com/leirui2/lumen/...        → HTTP 404
+```
+
+第一版写成了"前缀 + 路径"，结果"加速"反而让下载**全部失败**。
+
+**设计要点**：
+- 镜像只用于 **asset 下载**（大文件），API 查询仍直连（镜像对 API 支持不稳）；
+- **镜像失败自动回退直连** —— 镜像是"更快的路"不是"唯一的路"；
+- 每个镜像独立超时（25s），别让一个死源拖住整个更新；
+- **取消是用户意图**：发请求前就查取消，且不回退到下一个源；
+- 失败必须清掉 `.part` 残片。
+
 ---
 
 ## 7. 单实例
