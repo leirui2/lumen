@@ -227,7 +227,8 @@ def get_mirrors() -> list[str]:
     """取启用的镜像列表（从设置读）。
 
     - ``update_use_mirror=False`` → 不用镜像（只直连）
-    - ``update_mirrors`` 有值 → 用它（逗号分隔）
+    - ``update_mirrors`` 非空 → 用它（逗号分隔）
+      其中单独一项 ``-`` 表示"完全不用镜像"（等同关掉开关）
     - 否则 → 用内置默认列表
     """
     try:
@@ -237,7 +238,10 @@ def get_mirrors() -> list[str]:
         raw = settings().get("update_mirrors", "")
         if isinstance(raw, str) and raw.strip():
             items = [x.strip() for x in raw.replace("\n", ",").split(",")]
-            return [x for x in items if x]
+            items = [x for x in items if x]
+            if items == ["-"]:
+                return []
+            return items
     except Exception:
         pass
     return list(DEFAULT_MIRRORS)

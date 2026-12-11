@@ -163,6 +163,8 @@ class MainWindow(QMainWindow):
                                     "把纯色背景转成透明")
         self.act_assoc = self._act("设为默认看图程序…", self._set_default_app,
                                    None, "让 Lumen 成为图片 / DICOM 的默认打开方式")
+        self.act_settings = self._act("设置…", self._open_settings, None,
+                                      "自定义镜像列表等设置")
 
         # 方向键也翻页（列表未拦截时生效）
         self.act_prev.setShortcuts([QKeySequence("PgUp"), QKeySequence("Left")])
@@ -204,6 +206,8 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_export_all)
         m_file.addSeparator()
         m_file.addAction(self.act_assoc)
+        m_file.addSeparator()
+        m_file.addAction(self.act_settings)
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
         m_view = mb.addMenu("视图(&V)")
@@ -626,6 +630,16 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     # ================= 文件关联（设为默认看图程序）===================
+    def _open_settings(self) -> None:
+        """打开设置（目前只有镜像列表编辑器）。"""
+        from .settings_dialog import MirrorListDialog
+        s = settings()
+        dlg = MirrorListDialog(s.get("update_mirrors", "") or "", self)
+        if dlg.exec() == MirrorListDialog.DialogCode.Accepted:
+            s.set("update_mirrors", dlg.value())
+            s.save()
+            self._notify(f"设置已保存：{dlg.summary()}")
+
     def _set_default_app(self) -> None:
         """把 Lumen 关联为图片 / DICOM / RAW 的打开方式。
 

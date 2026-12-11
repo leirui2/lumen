@@ -102,6 +102,10 @@ class UpdateDialog(QDialog):
         self.lbl_mirror = QLabel(self._mirror_text())
         self.lbl_mirror.setObjectName("hint")
         hm.addWidget(self.lbl_mirror, 1)
+        self._mirror_edit = QPushButton("配置镜像…")
+        self._mirror_edit.setToolTip("自定义镜像地址列表")
+        self._mirror_edit.clicked.connect(self._edit_mirrors)
+        hm.addWidget(self._mirror_edit)
         root.addWidget(g_mirror)
 
         self._notes = QTextBrowser()
@@ -149,12 +153,38 @@ class UpdateDialog(QDialog):
             + ("…" if len(mirrors) > 3 else "")
 
     def _toggle_mirror(self, on: bool) -> None:
+        """开关加速。
+
+        两种状态都要更新提示文案 —— 之前只在"关闭"时写 _lbl_detail，
+        重新勾选后那句"已关闭加速，下载将直连 GitHub"还留在界面上，
+        看起来像没生效。
+        """
         s = settings()
         s.set("update_use_mirror", bool(on))
         s.save()
         self.lbl_mirror.setText(self._mirror_text())
-        if not on:
+        if on:
+            n = len(updater.get_mirrors())
+            self._lbl_detail.setText(
+                f"已开启加速：下载会依次尝试 {n} 个镜像，失败自动回退直连 GitHub。")
+        else:
             self._lbl_detail.setText("已关闭加速，下载将直连 GitHub。")
+
+    def _edit_mirrors(self) -> None:
+        """编辑自定义镜像列表。"""
+        from .settings_dialog import MirrorListDialog
+
+        s = settings()
+        current = s.get("update_mirrors", "") or ""
+        dlg = MirrorListDialog(current, self)
+        if dlg.exec() != MirrorListDialog.DialogCode.Accepted:
+            return
+        s.set("update_mirrors", dlg.value())
+        s.save()
+        self.lbl_mirror.setText(self._mirror_text())
+        self._lbl_detail.setText(
+            "镜像列表已保存。下次下载时生效。")
+        self._mirror_edit.setText(dlg.summary())
 
     # ---------------- 检查 ----------------
     def _check(self) -> None:
