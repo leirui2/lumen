@@ -138,9 +138,21 @@ Root: HKCU; Subkey: "Software\Classes\.srw"; ValueType: string; ValueName: ""; V
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 ; 装完引导去「默认应用」设置页，把 Lumen 设为真正的默认看图程序
 ;
-; 🔴 不能直接 Filename: "ms-settings:defaultapps"。
-; Inno Setup 的 [Run] 用 CreateProcess 启动，而 CreateProcess 只认**文件路径**，
-; 不认协议 URI（ms-settings: 由 ShellExecute 处理）→ 必然
-; "CreateProcess failed; code 2 / 系统找不到指定的文件"。
-; 必须借 explorer.exe 走 ShellExecute。
-Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:defaultapps"; Description: "去「默认应用」把 Lumen 设为默认看图程序"; Flags: postinstall skipifsilent nowait
+; 🔴 三个坑叠在一起，这里一次说清：
+;
+; 1) 不能裸写 Filename: "ms-settings:defaultapps"。
+;    Inno Setup 的 [Run] 默认用 CreateProcess 启动，CreateProcess 只认
+;    **文件路径**，不认协议 URI（ms-settings: 由 ShellExecute 处理）→
+;    "CreateProcess failed; code 2 / 系统找不到指定的文件"。
+;
+; 2) 包一层 explorer.exe 时，**不能用 {sys}**。
+;    {sys} = C:\Windows\system32，而 explorer.exe **不在那里**。
+;    本机实测：
+;      C:\Windows\explorer.exe            → 存在
+;      C:\Windows\system32\explorer.exe   → 不存在   ← 0.1.2 就栽在这
+;    {win} = C:\Windows 才对。
+;
+; 3) 最终采用 **shellexec**：让 Inno Setup 自己用 ShellExecute 启动，
+;    直接把协议 URI 交给系统解析。这样既不依赖 explorer.exe 的路径，
+;    也不受 CreateProcess 限制。
+Filename: "ms-settings:defaultapps"; Description: "去「默认应用」把 Lumen 设为默认看图程序"; Flags: postinstall skipifsilent shellexec nowait

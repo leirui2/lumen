@@ -193,8 +193,17 @@ def test_open_default_apps_falls_back_to_explorer(monkeypatch):
     assert calls[0][1] == "ms-settings:defaultapps"
 
 
-def test_installer_does_not_use_bare_uri():
-    """安装脚本的 [Run] 段不许把协议 URI 当 Filename。"""
+def test_installer_run_entry_uses_shellexec():
+    """安装脚本的 [Run] 若跑协议 URI，必须带 ``shellexec`` 标志。
+
+    Inno Setup 的 [Run] 默认走 **CreateProcess**，只认文件路径；
+    协议 URI（ms-settings:）必须由 ShellExecute 解析，否则
+    "CreateProcess failed; code 2 / 系统找不到指定的文件"。
+
+    也禁止用 ``{sys}\\explorer.exe`` 兜底 —— explorer.exe 不在
+    system32 里（实测 C:\\Windows\\system32\\explorer.exe 不存在），
+    会变成同一个报错，只是文件名换了。
+    """
     from pathlib import Path
     iss = Path(assoc.__file__).resolve().parents[2] / "packaging" / "windows" / "installer.iss"
     if not iss.exists():
@@ -204,7 +213,12 @@ def test_installer_does_not_use_bare_uri():
         s = line.strip()
         if not s.startswith("Filename:"):
             continue
-        # 只检查 Filename 本身；Parameters 里放 URI 是**正确**写法
-        filename = s.split(";")[0].split("Filename:", 1)[1].strip()
-        assert not filename.startswith('"ms-settings:'), (
-            f"[Run] 的 Filename 直接是协议 URI（CreateProcess 会 code 2）: {s}")
+        body = s.split(";")[0]           # 去掉行尾注释
+        filename = body.split("Filename:", 1)[1].strip()
+        # 1) 协议 URI 必须配 shellexec（Flags 在后面的字段里，查整行）
+        if "ms-settings:" in filename:
+            assert "shellexec" in s.lower(), (
+                f"[Run] 跑协议 URI 却没带 shellexec（CreateProcess 会 code 2）: {s}")
+        # 2) 不许用 {sys}\explorer.exe（那个路径不存在）
+        assert "{sys}\\explorer.exe" not in body.lower().replace("/", "\\"), (
+            f"[Run] 用了 {{sys}}\\explorer.exe，但 explorer.exe 不在 system32: {s}")
