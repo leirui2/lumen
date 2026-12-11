@@ -199,6 +199,78 @@ class ReleaseInfo:
 
 
 # ---------------------------------------------------------------- 网络 ----
+# GitHub 加速镜像。国内直连 GitHub 下载 Release 经常很慢或失败，
+# 通过镜像走 CDN 通常快得多。
+#
+# ⚠️ **格式很关键**：多数镜像是 `前缀 + 完整原始 URL`，
+# 不是 `前缀 + 路径`。实测（同一个 60MB 文件）：
+#     https://gh-proxy.com/https://github.com/...   → 正常
+#     https://gh-proxy.com/leirui2/lumen/...        → HTTP 404
+# 下面每一项都是按这个格式写的。
+#
+# 规则：
+# - 镜像只影响 **asset 下载**（大文件），API 查询仍走直连（数据量小，
+#   且镜像对 API 支持不稳定）。
+# - 镜像失败要**自动回退直连**，不能因为镜像挂了就不让用户更新。
+# - 镜像列表可在设置里改（逗号分隔）。
+DEFAULT_MIRRORS = [
+    "https://gh-proxy.com/https://github.com/",
+    "https://ghproxy.net/https://github.com/",
+    "https://ghfast.top/https://github.com/",
+]
+
+# 镜像请求超时（秒）—— 比直连短，挂了要赶紧回退
+MIRROR_TIMEOUT = 25
+
+
+def get_mirrors() -> list[str]:
+    """取启用的镜像列表（从设置读）。
+
+    - ``update_use_mirror=False`` → 不用镜像（只直连）
+    - ``update_mirrors`` 有值 → 用它（逗号分隔）
+    - 否则 → 用内置默认列表
+    """
+    try:
+        from ..config import settings
+        if not settings().get("update_use_mirror", True):
+            return []
+        raw = settings().get("update_mirrors", "")
+        if isinstance(raw, str) and raw.strip():
+            items = [x.strip() for x in raw.replace("\n", ",").split(",")]
+            return [x for x in items if x]
+    except Exception:
+        pass
+    return list(DEFAULT_MIRRORS)
+
+
+def mirror_url(url: str, mirror: str) -> str:
+    """把 GitHub 下载地址套上镜像前缀。
+
+    格式：`镜像前缀 + 完整原始 URL`。
+    前缀本身已经含 `https://github.com/` 的情况，直接拼路径即可。
+    """
+    if not mirror:
+        return url
+    base = mirror.rstrip("/")
+    if not base.endswith("/"):
+        base += "/"
+    # 前缀已经写全了原始 URL 的域名（形如 .../https://github.com/），
+    # 这时把原始 URL 的域名部分去掉，只留路径。
+    for host in ("https://github.com/", "http://github.com/"):
+        if base.endswith(host):
+            return base + url[len(host):]
+    # 否则是"前缀 + 完整原 URL"的形式
+    return base + url
+
+
+def _open(url: str, *, raw: bool, timeout: int):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "application/octet-stream" if raw else "application/vnd.github+json",
+    })
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _get(url: str, *, raw: bool = False, timeout: int = TIMEOUT):
     req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
@@ -312,17 +384,57 @@ def download_asset(
     progress: Callable[[int, int], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
 ) -> Path:
-    """流式下载（大文件不能一次读进内存）。"""
+    """流式下载（大文件不能一次读进内存）。
+
+    **走镜像加速**：先试 gh-proxy 等镜像前缀，失败自动回退直连。
+    镜像只是"更快的路"，不是"唯一的路"——镜像全挂时必须还能直连。
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / asset.name
     part = dest.with_suffix(dest.suffix + ".part")
 
-    req = urllib.request.Request(asset.url, headers={
+    mirrors = get_mirrors()
+    # 直连放在最后，作为兜底
+    attempts: list[tuple[str, str]] = []
+    for m in mirrors:
+        attempts.append((mirror_url(asset.url, m), f"镜像 {m.rstrip('/')}"))
+    attempts.append((asset.url, "直连"))
+
+    last_err: Exception | None = None
+    for url, label in attempts:
+        # 取消是用户意图：发起请求**之前**就要查，
+        # 否则会白白请求一个源才发现用户已经取消。
+        if is_cancelled and is_cancelled():
+            part.unlink(missing_ok=True)
+            raise UpdateError("已取消下载。")
+        try:
+            _download_to(asset, url, part, progress, is_cancelled)
+            part.replace(dest)
+            return dest
+        except UpdateError as exc:
+            last_err = exc
+            part.unlink(missing_ok=True)
+            # 取消是用户意图，不要回退到下一个源
+            if "已取消" in str(exc):
+                raise
+            continue
+        except Exception as exc:                       # noqa: BLE001
+            last_err = exc
+            part.unlink(missing_ok=True)
+            continue
+
+    raise UpdateError(f"下载失败（已尝试 {len(attempts)} 个源）：{last_err}")
+
+
+def _download_to(asset: ReleaseAsset, url: str, part: Path,
+                 progress, is_cancelled) -> None:
+    """把 asset 下载到 part（临时文件）。"""
+    req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
         "Accept": "application/octet-stream",
     })
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=MIRROR_TIMEOUT) as resp:
             total = int(resp.headers.get("Content-Length") or asset.size or 0)
             done = 0
             with open(part, "wb") as f:
@@ -337,17 +449,13 @@ def download_asset(
                     if progress:
                         progress(done, total)
     except UpdateError:
-        part.unlink(missing_ok=True)
         raise
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(f"HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
-        part.unlink(missing_ok=True)
-        raise UpdateError(f"下载失败：{exc.reason}") from exc
+        raise UpdateError(f"{exc.reason}") from exc
     except Exception as exc:                       # noqa: BLE001
-        part.unlink(missing_ok=True)
-        raise UpdateError(f"下载失败：{type(exc).__name__}: {exc}") from exc
-
-    part.replace(dest)
-    return dest
+        raise UpdateError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def sha256_of(path: Path, *, chunk: int = 1024 * 1024) -> str:

@@ -58,6 +58,12 @@ class Settings:
         self.icc_enabled: bool = True
         self.icc_monitor_profile: str = ""        # 空=自动取系统显示器配置
 
+        # ---- 更新加速 ----
+        # GitHub Release 下载走哪些镜像前缀（逗号分隔）。
+        # 空字符串 = 不用镜像，只直连；留空则用内置默认列表。
+        self.update_mirrors: str = ""
+        self.update_use_mirror: bool = True
+
         self._extra: dict[str, Any] = {}
 
     def get(self, key: str, default: Any = None) -> Any:

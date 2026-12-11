@@ -5,13 +5,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox,
-                               QHBoxLayout, QLabel, QMessageBox,
+from PySide6.QtCore import (QMetaObject, QObject, QThread, QTimer, Qt, Signal,
+                            Slot)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox,
+                               QGroupBox, QHBoxLayout, QLabel, QMessageBox,
                                QProgressBar, QPushButton, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 from .. import APP_VERSION_DISPLAY, __version__
+from ..config import settings
 from ..core import updater
 from ..core.updater import ReleaseInfo, ReleaseAsset, UpdateError
 
@@ -19,7 +21,9 @@ from ..core.updater import ReleaseInfo, ReleaseAsset, UpdateError
 class _CheckWorker(QObject):
     done = Signal(object, object)      # (ReleaseInfo|None, error|None)
 
-    def run(self) -> None:
+    @Slot()
+    def start(self) -> None:
+        """在 **worker 线程**执行（由 invokeMethod + QueuedConnection 触发）。"""
         try:
             rel = updater.fetch_latest(__version__, include_prerelease=True)
             self.done.emit(rel, None)
@@ -41,7 +45,8 @@ class _DownloadWorker(QObject):
     def cancel(self) -> None:
         self._cancel = True
 
-    def run(self) -> None:
+    @Slot()
+    def start(self) -> None:
         try:
             f = updater.download_asset(
                 self._asset, self._dest,
@@ -87,6 +92,18 @@ class UpdateDialog(QDialog):
         self._lbl_state.setObjectName("title")
         root.addWidget(self._lbl_state)
 
+        # ---- 下载加速 ----
+        g_mirror = QGroupBox("下载加速")
+        hm = QHBoxLayout(g_mirror)
+        self.chk_mirror = QCheckBox("使用 GitHub 加速镜像")
+        self.chk_mirror.setChecked(bool(settings().get("update_use_mirror", True)))
+        self.chk_mirror.toggled.connect(self._toggle_mirror)
+        hm.addWidget(self.chk_mirror)
+        self.lbl_mirror = QLabel(self._mirror_text())
+        self.lbl_mirror.setObjectName("hint")
+        hm.addWidget(self.lbl_mirror, 1)
+        root.addWidget(g_mirror)
+
         self._notes = QTextBrowser()
         self._notes.setOpenExternalLinks(True)
         self._notes.setVisible(False)
@@ -123,17 +140,60 @@ class UpdateDialog(QDialog):
         row.addWidget(self._buttons)
         root.addLayout(row)
 
+    # ---------------- 下载加速 ----------------
+    def _mirror_text(self) -> str:
+        mirrors = updater.get_mirrors()
+        if not mirrors:
+            return "（当前只用直连 GitHub）"
+        return "　" + "、".join(m.rstrip("/").replace("https://", "") for m in mirrors[:3]) \
+            + ("…" if len(mirrors) > 3 else "")
+
+    def _toggle_mirror(self, on: bool) -> None:
+        s = settings()
+        s.set("update_use_mirror", bool(on))
+        s.save()
+        self.lbl_mirror.setText(self._mirror_text())
+        if not on:
+            self._lbl_detail.setText("已关闭加速，下载将直连 GitHub。")
+
     # ---------------- 检查 ----------------
     def _check(self) -> None:
+        # 🔴 QThread **必须给 parent**（= 对话框），否则：
+        #   self._thread = None 之后 QThread 立刻被 GC 回收，
+        #   而线程还在跑 → "QThread: Destroyed while thread is still running" → 崩溃。
+        # 同理 worker 也要有 parent，否则 moveToThread 后没人持有它。
         self._thread = QThread(self)
+        # worker **不能有 parent**：它 moveToThread 到了 worker 线程，
+        # 而 parent 必须在 GUI 线程，Qt 会报
+        # "Cannot create children for a parent that is in a different thread"。
+        # 生命周期靠 self._worker 持有引用 + finished 时 deleteLater。
         self._worker = _CheckWorker()
         self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.done.connect(self._on_checked)
+        # 🔴 触发 worker 的正确姿势：`invokeMethod(..., QueuedConnection)`。
+        #
+        # 三种写法的坑（都实测踩过）：
+        #  a) thread.started.connect(worker.run)
+        #     → run 是普通 Python 方法不是槽，started 在 **GUI 线程**处理，
+        #       网络请求在 GUI 线程同步跑（界面卡死）；
+        #  b) QTimer.singleShot(0, worker.run)
+        #     → 静态重载会把 receiver 当成**当前线程**的 child，
+        #       在 worker 线程里建出跨线程对象 → Qt 报
+        #       "Cannot create children for a parent that is in a different thread"；
+        #  c) QTimer(worker) 实例
+        #     → 同 b，parent 线程归属错乱。
+        #
+        # invokeMethod + QueuedConnection 是 Qt 官方推荐做法：
+        # 事件投递给 worker 所在线程的事件循环，在那里执行 start()。
+        QMetaObject.invokeMethod(self._worker, "start",
+                                Qt.ConnectionType.QueuedConnection)
         self._thread.start()
+        self._worker.done.connect(self._on_checked)
+        self._thread.finished.connect(self._on_thread_finished)
 
     def _on_checked(self, rel: ReleaseInfo | None, err: Exception | None) -> None:
-        self._stop_thread()
+        # 注意：**不要**在这里 wait 线程（会阻塞 GUI 线程）。
+        # 只请求退出；对象回收交给 _on_thread_finished。
+        self._request_quit()
         if err is not None:
             self._lbl_state.setText("检查失败")
             msg = str(err) if isinstance(err, UpdateError) else \
@@ -202,9 +262,12 @@ class UpdateDialog(QDialog):
         self._worker = _DownloadWorker(self._asset, checksum,
                                        updater.update_cache_dir())
         self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
+        # 同 _check：用 invokeMethod + QueuedConnection 在 worker 线程触发
+        QMetaObject.invokeMethod(self._worker, "start",
+                                Qt.ConnectionType.QueuedConnection)
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_downloaded)
+        self._thread.finished.connect(self._on_thread_finished)
         self._thread.start()
 
     def _on_progress(self, done: int, total: int) -> None:
@@ -219,7 +282,7 @@ class UpdateDialog(QDialog):
             self._bar.setFormat(updater.human_size(done))
 
     def _on_downloaded(self, f: Path | None, err: Exception | None) -> None:
-        self._stop_thread()
+        self._request_quit()
         self._btn_close.setEnabled(True)
         self._bar.setVisible(False)
 
@@ -287,15 +350,37 @@ class UpdateDialog(QDialog):
         else:
             subprocess.Popen(["xdg-open", d])
 
-    def _stop_thread(self) -> None:
-        if self._thread:
-            self._thread.quit()
-            self._thread.wait(3000)
-            self._thread = None
+    def _request_quit(self) -> None:
+        """请求 worker 线程的事件循环退出（不阻塞 GUI 线程）。"""
+        t = self._thread
+        if t is None:
+            return
+        try:
+            t.quit()
+        except RuntimeError:
+            pass
+
+    def _on_thread_finished(self) -> None:
+        """worker 线程真正结束后回收对象。"""
+        t = self._thread
+        self._thread = None
+        w = self._worker
+        self._worker = None
+        if w is not None:
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        if t is not None:
+            try:
+                t.deleteLater()
+            except RuntimeError:
+                pass
         self._worker = None
 
     def closeEvent(self, event) -> None:
         if isinstance(self._worker, _DownloadWorker):
             self._worker.cancel()
-        self._stop_thread()
+        # 只请求退出，不 wait（否则阻塞 GUI 线程）
+        self._request_quit()
         super().closeEvent(event)
