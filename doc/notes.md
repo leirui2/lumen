@@ -189,6 +189,57 @@ PNG/TIFF 的 16bit 只有灰度能保证逐像素无损；16bit RGB 会被 Pillo
 
 `jpeg → jpg`、`tiff → tif`。不归一的话导出对话框选 "JPEG" 得到的文件名后缀是 `.jpeg`，而后续 `on_exists` 判断按 `.jpg` 找，永远找不到同名文件，静默覆盖。
 
+### 3.7 🔴 `QLabel.setPixmap()` 不会缩放超尺寸的图
+
+**症状**：抠图预览只显示图片的**左上角**，而且完全不能缩放/平移。
+
+**根因**：`QLabel` 把 pixmap 按**原始像素**画进自己的矩形，超出部分直接被裁掉。
+它没有缩放能力（`setScaledContents` 有，但拉伸变形且无交互）。
+
+**修法**：用 `QGraphicsView`（Lumen 主视图的 `ImageView` 直接复用）——
+滚轮缩放、拖拽平移、适应窗口全都现成。
+
+> **教训**：凡是"显示一张可能比控件大的图"，都不能用 `QLabel`。
+> `QLabel` 适合放图标/小图，不适合做图片查看器。
+
+### 3.8 🔴 撤销栈必须存「修改前」的像素
+
+**症状**：撤销按钮点了没反应，撤销后像素还是修改后的值。
+
+**根因**：在"掩码已被修改"的信号槽里取区域副本 —— 那是**修改后**的值。
+撤销时把它写回去，等于又写了一遍修改后的内容。
+
+**修法**：修改**前**就把快照发出去：
+
+```python
+# 视图里
+before = region.copy()          # 修改前
+region[disk] = val              # 修改
+self.beforePatch.emit(rect, before)   # 把"修改前"发出去
+```
+
+> 通用教训：**任何"记录历史以便撤销"的逻辑，快照必须在写入之前取**。
+> 在写入之后取到的是新值。
+
+### 3.9 🔴 `mapToScene` 在 PySide6 里没有 QPointF 重载
+
+Lumen 的第 2 次踩这个坑（第一次在主视图的滚轮缩放）。
+
+```python
+self.mapToScene(event.position())     # ❌ TypeError
+```
+
+PySide6 只提供 `mapToScene(QPoint)` / `(QRect)` / `(QPolygon)` / `(QPainterPath)`。
+`event.position()` 返回 `QPointF`，必须先取整：
+
+```python
+p = QPoint(int(round(pos.x())), int(round(pos.y())))
+scene = self.mapToScene(p)
+```
+
+> **教训**：Qt 的 C++ API 有隐式 `QPointF → QPoint` 转换，PySide6 **没有**。
+> 凡是 C++ 里能直接传的类型，PySide6 里都要先显式转换。
+
 ---
 
 ## 4. DICOM
