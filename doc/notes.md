@@ -316,6 +316,46 @@ if self._source is not None:
 > **教训**：凡是"按尺寸决定策略"的逻辑，判断依据必须是**原始尺寸**，
 > 不是为了省内存而降采样后的那份。
 
+### 3.14 🔴 Inno Setup 的 [Run] 不能直接跑协议 URI
+
+**症状**：装完弹
+`Setup / Unable to execute file: / ms-settings:defaultapps / CreateProcess failed; code 2 / 系统找不到指定的文件。`
+
+**根因**：Inno Setup 的 `[Run]` 段用 **CreateProcess** 启动条目，
+而 CreateProcess **只认文件路径**，不认协议 URI。
+`ms-settings:` 是协议，必须由 **ShellExecute** 解析。
+
+实测三种方式（同一台机）：
+
+| 方式 | 结果 |
+|---|---|
+| `subprocess.Popen(["ms-settings:defaultapps"])` | ❌ winerror=2「系统找不到指定的文件」 |
+| `explorer.exe ms-settings:defaultapps` | ✅ pid 起来了 |
+| `os.startfile("ms-settings:defaultapps")` | ✅ OK |
+
+**修法**：借 explorer.exe 走 ShellExecute。
+
+```ini
+[Run]
+Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:defaultapps"; \
+  Description: "去「默认应用」把 Lumen 设为默认看图程序"; \
+  Flags: postinstall skipifsilent nowait
+```
+
+> 同类陷阱：`http://`、`mailto:`、`file:` 等一切协议 URI 在 `[Run]` 里
+> 都必须包一层 explorer.exe（或 `cmd /c start "" URI`）。
+
+`lumen/core/assoc.py` 的 `open_default_apps()` 也同步加了 explorer 兜底
+（原来失败时的回退是 `shell:AppsFolder\...DefaultExperienceHost`，
+那个路径在新版 Windows 上已经不存在了）。
+
+锁定测试：`tests/test_assoc.py`
+- `test_no_bare_ms_settings_exec` —— 源码里不许 `Popen(["ms-settings:...`
+- `test_open_default_apps_falls_back_to_explorer` —— 兜底必须是 explorer.exe
+- `test_installer_does_not_use_bare_uri` —— 安装脚本 `Filename:` 不许是协议 URI
+  （**只查 Filename，不查 Parameters** —— URI 放 Parameters 是正确写法，
+  第一版测试把整行一起查，误报了自己）
+
 ---
 
 ## 4. DICOM

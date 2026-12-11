@@ -137,4 +137,10 @@ Root: HKCU; Subkey: "Software\Classes\.srw"; ValueType: string; ValueName: ""; V
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 ; 装完引导去「默认应用」设置页，把 Lumen 设为真正的默认看图程序
-Filename: "ms-settings:defaultapps"; Description: "去「默认应用」把 Lumen 设为默认看图程序"; Flags: postinstall skipifsilent runhidden
+;
+; 🔴 不能直接 Filename: "ms-settings:defaultapps"。
+; Inno Setup 的 [Run] 用 CreateProcess 启动，而 CreateProcess 只认**文件路径**，
+; 不认协议 URI（ms-settings: 由 ShellExecute 处理）→ 必然
+; "CreateProcess failed; code 2 / 系统找不到指定的文件"。
+; 必须借 explorer.exe 走 ShellExecute。
+Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:defaultapps"; Description: "去「默认应用」把 Lumen 设为默认看图程序"; Flags: postinstall skipifsilent nowait

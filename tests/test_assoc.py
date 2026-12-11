@@ -149,3 +149,62 @@ def test_current_associations_returns_dict():
     assert isinstance(cur, dict)
     if "错误" not in cur:
         assert ".jpg" in cur
+
+
+# ---------------------------------------------------------------- 打开设置页
+#
+# 事故：Inno Setup 的 [Run] 里写了 `Filename: "ms-settings:defaultapps"`，
+# 装完弹「Unable to execute file / CreateProcess failed; code 2」。
+# 根因是 CreateProcess 只认文件路径，不认协议 URI。
+# 下面两条把这个教训锁死。
+
+
+def test_no_bare_ms_settings_exec():
+    """源码里不许用 subprocess 直接跑 ms-settings:。
+
+    CreateProcess 不认协议 URI → code 2「系统找不到指定的文件」。
+    必须经 os.startfile 或 explorer.exe 走 ShellExecute。
+    """
+    import re
+    src = (assoc.__file__)
+    text = open(src, encoding="utf-8").read()
+    # 允许出现在字符串/注释里，禁止出现在 Popen/run 的列表首项
+    bad = re.findall(
+        r"(?:Popen|run|call|check_output)\s*\(\s*\[?\s*[\"']ms-settings:",
+        text)
+    assert not bad, f"不要用 CreateProcess 跑协议 URI: {bad}"
+
+
+def test_open_default_apps_falls_back_to_explorer(monkeypatch):
+    """os.startfile 失败时要用 explorer.exe 兜底，且 explorer 一定走 ShellExecute。"""
+    calls = []
+
+    def boom(_):
+        raise OSError("no association")
+
+    monkeypatch.setattr(assoc.os, "startfile", boom, raising=False)
+    monkeypatch.setattr(
+        assoc.subprocess, "Popen",
+        lambda args, *a, **k: calls.append(list(args)) or None)
+
+    assoc.open_default_apps()
+    assert calls, "startfile 失败后没有兜底"
+    assert calls[0][0].lower().endswith("explorer.exe")
+    assert calls[0][1] == "ms-settings:defaultapps"
+
+
+def test_installer_does_not_use_bare_uri():
+    """安装脚本的 [Run] 段不许把协议 URI 当 Filename。"""
+    from pathlib import Path
+    iss = Path(assoc.__file__).resolve().parents[2] / "packaging" / "windows" / "installer.iss"
+    if not iss.exists():
+        pytest.skip("没有安装脚本")
+    text = iss.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("Filename:"):
+            continue
+        # 只检查 Filename 本身；Parameters 里放 URI 是**正确**写法
+        filename = s.split(";")[0].split("Filename:", 1)[1].strip()
+        assert not filename.startswith('"ms-settings:'), (
+            f"[Run] 的 Filename 直接是协议 URI（CreateProcess 会 code 2）: {s}")

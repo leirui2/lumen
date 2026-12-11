@@ -338,13 +338,20 @@ def open_default_apps() -> None:
     （这是防恶意软件的设计）。所以自动注册只能做到
     "右键 → 打开方式 → Lumen" 一等公民；真正设为默认需要用户在
     设置里点一下，或在这里打开设置页引导。
+
+    🔴 `ms-settings:` 是**协议 URI**，必须走 ShellExecute。
+    `os.startfile` 在多数机器上是 ShellExecute 包装，能用；
+    但 PyInstaller 打包后偶发失败，所以回退用 explorer.exe
+    （explorer 一定走 ShellExecute）。
+    **不要**用 subprocess 直接 CreateProcess 去跑 `ms-settings:...` ——
+    CreateProcess 只认文件路径，会报 code 2「系统找不到指定的文件」。
     """
-    try:
-        os.startfile("ms-settings:defaultapps")     # type: ignore[attr-defined]
-    except Exception:
+    for launch in (
+        lambda: os.startfile("ms-settings:defaultapps"),     # type: ignore[attr-defined]
+        lambda: subprocess.Popen(["explorer.exe", "ms-settings:defaultapps"]),
+    ):
         try:
-            subprocess.Popen(
-                ["explorer.exe", "shell:AppsFolder\\Windows.DefaultExperienceHost_cw5n1h2txyewy"],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            launch()
+            return
         except Exception:
-            pass
+            continue
