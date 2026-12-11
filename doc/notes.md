@@ -279,6 +279,42 @@ macOS runner 排队最久，每次新 run 一来就被取消，导致 macOS job 
 
 两者都会漏掉一部分错误（且 `py_compile` 会顺手写 `__pycache__`）。`tools/syntax_check.py` 用 `compile(source, path, "exec")` 遍历 34 个文件，作为提交前的第一道闸。
 
+### 5.4 🔴 无窗口子命令必须在 `QApplication` 之前处理
+
+**症状**：`Lumen.exe --version` **永远不返回**（实测 120 秒超时）。看起来像"启动很慢"，其实是挂死。
+
+**根因**：处理 `--version` 的代码写在 `QApplication` 创建**之后**。
+打包成 windowed exe（`--windowed`，无控制台）时 `print()` 无处输出，
+于是进程继续往下走、创建窗口、进入 GUI 事件循环——**永远不会退出**。
+
+自动化脚本/CI 调 `Lumen.exe --version` 就会整个卡住。
+
+**修法**：所有"报告信息然后退出"的子命令都挪到 `QApplication` 之前：
+
+```python
+def main(argv=None):
+    argv = list(sys.argv if argv is None else argv)
+    if "--version" in argv or "-V" in argv:
+        ...            # 打印 + 写 version.txt + return 0
+    if "--register-associations" in argv or ...:
+        ...            # 注册 + 写 assoc.log + return 0
+    app = QApplication(argv)     # ← 到这里才允许创建 GUI
+```
+
+**教训**：任何"打印信息然后退出"的 CLI 分支，如果放在 `QApplication` 之后，
+在 windowed 模式下**必然挂死**——因为 stdout 不存在，进程不会结束。
+
+**锁定**：`tests/test_cli.py` 断言子命令分支的行号 < `QApplication` 创建的行号，
+并用 spy 断言 `--version` **不会创建 QApplication**。
+
+### 5.5 🔴 windowed exe 的 stdout 不可见，输出要写文件
+
+`--windowed` 打包后没有控制台，`print()` 的内容**看不到**（不是报错，是静默丢弃）。
+所以凡是"给脚本看的输出"，必须同时写到文件：
+
+- `--version` → `%APPDATA%\Lumen\version.txt`
+- `--register-associations` → `%APPDATA%\Lumen\assoc.log`
+
 ---
 
 ## 6. 版本号与自动更新
