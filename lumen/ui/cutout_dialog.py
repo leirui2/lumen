@@ -27,20 +27,24 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QLabel, QMessageBox, QPushButton, QSpinBox,
                                QVBoxLayout, QWidget)
 
-from ..core.cutout import (CutoutOptions, build_alpha, crop_to_content,
-                            remove_background)
+from ..core.cutout import (CutoutOptions, build_alpha, build_alpha_streaming,
+                            crop_to_content, remove_background)
 from .mask_editor import MaskEditorView
 
 PREVIEW_MAX = 1400        # 预览最长边（屏幕放得下就够）
+BIG_STREAM_PIXELS = 12_000_000   # 超过 1200 万像素走流式路径
+BAND_ROWS = 512           # 流式读取的行带高度
 
 
 class CutoutDialog(QDialog):
     def __init__(self, rgb=None, parent: QWidget | None = None,
-                 source_name: str = "") -> None:
+                 source_name: str = "", source=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("抠图编辑器（自动 + 手动修边）")
         self.resize(900, 760)
         self._src = rgb          # 原始 uint8 (H,W,3)
+        self._src_preview = rgb  # 预览用的 RGB（大图时是降采样后的）
+        self._source = source    # ImageSource，可流式读（大图用）
         self._full = None        # 全分辨率 RGBA 结果（保存用）
         self._alpha: np.ndarray | None = None   # 全分辨率掩码（手动编辑用）
         self._source_name = source_name
@@ -153,16 +157,46 @@ class CutoutDialog(QDialog):
         )
 
     def _recompute(self) -> None:
-        """重算全分辨率掩码并交给编辑视图。"""
+        """重算全分辨率掩码并交给编辑视图。
+
+        大图（超过阈值）走**流式**路径：源图不整份进内存，
+        逐行带读、按需计算，最后写成 TiledMask。
+        小图走普通路径（更快）。
+        """
         try:
-            alpha, bg, _count = build_alpha(self._src, self._options())
+            alpha, bg, _count = self._build_mask()
         except Exception as exc:
             self.lbl_info.setText(f"处理失败：{exc}")
             return
         self._undo.clear()
         self._redo.clear()
-        self.view.set_image(self._src, alpha)
+        self.view.set_image(self._src_preview, alpha)
         self._update_info(bg)
+
+    def _build_mask(self):
+        """按图像大小选路径。
+
+        ⚠️ 判断依据是**源文件的真实尺寸**，不是传进来的 ``self._src`` ——
+        主窗口为了省内存传的是降采样后的 RGB，用它判断会永远走不到流式。
+        """
+        opts = self._options()
+        h, w = self._src.shape[:2]
+        if self._source is not None:
+            m = getattr(self._source, "meta", None)
+            if m is not None and getattr(m, "width", 0) and getattr(m, "height", 0):
+                h, w = int(m.height), int(m.width)
+        px = h * w
+
+        self._src_preview = self._src
+
+        if px > BIG_STREAM_PIXELS and hasattr(self._source, "read_bands"):
+            # 流式：源图不整份驻留。传**工厂**（要扫两遍）
+            alpha, bg, count = build_alpha_streaming(
+                lambda: self._source.read_bands(BAND_ROWS), opts)
+            return alpha, bg, count
+
+        alpha, bg, count = build_alpha(self._src, opts)
+        return alpha, bg, count
 
     def _on_auto_changed(self) -> None:
         """自动参数变了 → 重算（手工修边会被清除，要提示）。"""
@@ -240,7 +274,13 @@ class CutoutDialog(QDialog):
         if alpha is None:
             return
         h, w = alpha.shape[:2]
-        transparent = int(np.count_nonzero(alpha == 0))
+        # 🔴 TiledMask 不是 ndarray：`alpha == 0` 返回 False（对象比较），
+        # count_nonzero 得到 0 —— 会显示"透明 0.0%"。
+        # 必须走它自己的 count_zero()。
+        if hasattr(alpha, "count_zero"):
+            transparent = int(alpha.count_zero())
+        else:
+            transparent = int(np.count_nonzero(alpha == 0))
         total = max(1, h * w)
         parts = [f"{w}×{h}", f"透明 {transparent * 100.0 / total:.1f}%"]
         if bg is not None:
@@ -250,7 +290,7 @@ class CutoutDialog(QDialog):
         self.lbl_info.setText("　·　".join(parts))
 
     def _save(self) -> None:
-        alpha = self.view.alpha_full()
+        alpha = self.view.alpha_array()
         if alpha is None or self._src is None:
             return
         name = Path(self._source_name).stem if self._source_name else "image"
@@ -260,14 +300,15 @@ class CutoutDialog(QDialog):
         if not path:
             return
         try:
-            # 用**全分辨率** RGB + 当前掩码合成
-            rgba = np.empty((alpha.shape[0], alpha.shape[1], 4), np.uint8)
-            rgba[:, :, :3] = self._src
-            rgba[:, :, 3] = alpha
+            from ..core.png_writer import write_rgba_png
             if self.chk_crop.isChecked():
-                rgba = crop_to_content(rgba)
-            from PIL import Image
-            Image.fromarray(np.ascontiguousarray(rgba), "RGBA").save(path, "PNG")
+                rgba = np.empty((alpha.shape[0], alpha.shape[1], 4), np.uint8)
+                rgba[:, :, :3] = self._src
+                rgba[:, :, 3] = alpha
+                out = crop_to_content(rgba)
+                write_rgba_png(path, out[:, :, :3], out[:, :, 3])
+            else:
+                write_rgba_png(path, self._src, alpha)
         except Exception as exc:
             QMessageBox.warning(self, "保存失败", str(exc))
             return

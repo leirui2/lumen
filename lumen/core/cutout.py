@@ -57,7 +57,11 @@ class CutoutResult:
 
 # ---------------------------------------------------------------- 颜色 ----
 def _to_rgb(arr: np.ndarray) -> np.ndarray:
-    """任意形状 → (H, W, 3) uint8。灰度复制成三通道；带 alpha 的丢掉 alpha。"""
+    """任意形状 → (H, W, 3) uint8。灰度复制成三通道；带 alpha 的丢掉 alpha。
+
+    ⚠️ 大图慎用：灰度图会被复制成 3 份（10000² 的 16bit 灰度
+    → 200MB → 600MB）。大图路径请用 ``_row_view`` 按行取。
+    """
     a = np.asarray(arr)
     if a.ndim == 2:
         if a.dtype != np.uint8:
@@ -76,18 +80,52 @@ def _to_rgb(arr: np.ndarray) -> np.ndarray:
     raise LumenError(f"不支持的形状：{a.shape}")
 
 
+def _row_view(arr: np.ndarray, y0: int, y1: int) -> np.ndarray:
+    """取第 y0..y1 行，转成 (行数, 3) uint8 —— 不复制整图。
+
+    灰度图在这里才展开成 3 通道（只展开这一段），
+    避免 10000² 灰度图一次性变成 600MB。
+    """
+    a = arr[y0:y1]
+    if a.ndim == 2:
+        if a.dtype != np.uint8:
+            a = np.clip(a, 0, 255).astype(np.uint8)
+        return np.repeat(a[:, :, None], 3, axis=2)
+    if a.shape[2] == 1:
+        if a.dtype != np.uint8:
+            a = np.clip(a, 0, 255).astype(np.uint8)
+        return np.repeat(a, 3, axis=2)
+    rgb = a[:, :, :3]
+    if rgb.dtype != np.uint8:
+        rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+    return rgb
+
+
+def _shape_of(arr: np.ndarray) -> tuple[int, int]:
+    a = np.asarray(arr)
+    if a.ndim == 2:
+        return a.shape
+    if a.ndim == 3 and a.shape[2] >= 1:
+        return a.shape[0], a.shape[1]
+    raise LumenError(f"不支持的形状：{a.shape}")
+
+
 def estimate_background(arr: np.ndarray, ring: int = 2) -> tuple[int, int, int]:
     """估计背景色：四边一圈像素的逐通道中位数。
 
     ``ring`` 是取边几圈像素（默认 2）。图像太小时自动收窄。
     """
-    rgb = _to_rgb(arr)
-    h, w = rgb.shape[:2]
+    h, w = _shape_of(arr)
     r = max(1, min(int(ring), max(1, min(h, w) // 4)))
-    parts = [rgb[:r].reshape(-1, 3), rgb[h - r:].reshape(-1, 3)]
+    parts = [
+        _row_view(arr, 0, r).reshape(-1, 3),
+        _row_view(arr, h - r, h).reshape(-1, 3),
+    ]
     if r < w:
-        parts.append(rgb[:, :r].reshape(-1, 3))
-        parts.append(rgb[:, w - r:].reshape(-1, 3))
+        left = np.asarray(arr[:, :r])
+        right = np.asarray(arr[:, w - r:])
+        parts.append(_row_view(left, 0, left.shape[0]).reshape(-1, 3))
+        parts.append(_row_view(right, 0, right.shape[0]).reshape(-1, 3))
     samples = np.concatenate(parts, axis=0)
     med = np.median(samples.astype(np.float32), axis=0)
     return (int(round(med[0])), int(round(med[1])), int(round(med[2])))
@@ -249,24 +287,179 @@ def _components_touching_border(labels: np.ndarray, count: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- 主流程 ----
+def build_alpha_streaming(
+    band_factory,
+    opts: CutoutOptions | None = None,
+    bg_color: tuple[int, int, int] | None = None,
+):
+    """流式算 alpha。
+
+    ``band_factory`` 必须是**可调用对象**，每次调用返回一个全新的
+    ``(y0, y1, rgb)`` 生成器（例如 ``lambda: src.read_bands(512)``）。
+
+    🔴 为什么必须是工厂而不是生成器本身：背景色要从**边框**估，
+    而边框（下边界）在流的末尾 —— 不知道背景色就没法算"像背景"的段。
+    所以必须扫两遍：第一遍只取边框样本，第二遍算段。
+    生成器只能消费一次，因此这里要的是"能再开一次流"的工厂。
+
+    （第一版直接存下所有行带，等于整图驻留 —— 流式就白做了。）
+
+    内存对比（10000² RGB）：
+        一次性解码      RGB 286MB + int16 diff 572MB ≈ 858MB
+        流式            一个行带 15MB + 行段表（几十 KB）+ alpha 95MB
+
+    返回 (TiledMask, 背景色, 去掉的像素数)。
+    """
+    if not callable(band_factory):
+        raise LumenError(
+            "build_alpha_streaming 需要可调用的 band_factory（能再开一次流），"
+            "不能直接传生成器 —— 见函数文档。")
+
+    o = opts or CutoutOptions()
+    o.validate()
+    tol = int(o.tolerance)
+
+    # ---- 第一遍：只取边框样本（首带前 2 行 + 末带后 2 行 + 首末列）----
+    first_band = None
+    last_band = None
+    total_h = 0
+    total_w = 0
+    for y0, y1, arr in band_factory():
+        if first_band is None:
+            first_band = arr
+        last_band = arr
+        total_h = max(total_h, y1)
+        total_w = max(total_w, arr.shape[1])
+    if first_band is None or total_h == 0:
+        raise LumenError("没有读到任何像素")
+
+    if bg_color is not None:
+        bg = bg_color
+    else:
+        samples = [
+            first_band[:2].reshape(-1, 3),
+            first_band[:, :2].reshape(-1, 3),
+            first_band[:, -2:].reshape(-1, 3),
+            last_band[-2:].reshape(-1, 3),
+            last_band[:, :2].reshape(-1, 3),
+            last_band[:, -2:].reshape(-1, 3),
+        ]
+        smp = np.concatenate(samples, axis=0)
+        med = np.median(smp.astype(np.float32), axis=0)
+        bg = (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+    del first_band, last_band
+
+    # ---- 第二遍：逐行算段（只存段，不存像素）----
+    row_runs: list[list[tuple[int, int]]] = []
+    bgv = np.asarray(bg, np.int16)
+    for y0, y1, arr in band_factory():
+        for i in range(arr.shape[0]):
+            diff = np.abs(arr[i].astype(np.int16) - bgv)
+            m = diff.max(axis=1) <= tol
+            if not m.any():
+                row_runs.append([])
+                continue
+            d = np.diff(np.concatenate(([0], m.astype(np.uint8), [0])))
+            e = np.flatnonzero(d)
+            row_runs.append([(int(e[k]), int(e[k + 1])) for k in range(0, len(e), 2)])
+
+    return _runs_to_alpha(row_runs, o, bg, total_h, total_w)
+
+
+def _runs_to_alpha(row_runs, opts: CutoutOptions, bg, h: int, w: int):
+    """把"每行的背景段"合并成 alpha（流式与分块两条路径共用）。"""
+    from .tiled_mask import TiledMask
+
+    parent = [0]
+
+    def find(x: int) -> int:
+        r = x
+        while parent[r] != r:
+            r = parent[r]
+        while parent[x] != r:
+            parent[x], x = r, parent[x]
+        return r
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    labels: list[list[tuple[int, int, int]]] = []
+    nxt = 1
+    prev: list[tuple[int, int, int]] = []
+    for runs in row_runs:
+        cur: list[tuple[int, int, int]] = []
+        for s, e in runs:
+            lab = 0
+            for ps, pe, pl in prev:
+                if s < pe and ps < e:
+                    if lab == 0:
+                        lab = pl
+                    else:
+                        union(lab, pl)
+            if lab == 0:
+                lab = nxt
+                parent.append(lab)
+                nxt += 1
+            cur.append((s, e, lab))
+        labels.append(cur)
+        prev = cur
+
+    roots = set()
+    if labels:
+        for s, e, lab in labels[0]:
+            roots.add(find(lab))
+        for s, e, lab in labels[-1]:
+            roots.add(find(lab))
+        for yi, cur in enumerate(labels):
+            if yi in (0, len(labels) - 1):
+                continue
+            if cur:
+                roots.add(find(cur[0][2]))
+                roots.add(find(cur[-1][2]))
+
+    out = TiledMask(h, w, fill=255)
+    count = 0
+    for yi, cur in enumerate(labels):
+        for s, e, lab in cur:
+            if (not opts.edge_only) or (find(lab) in roots):
+                out.fill_rect(yi, yi + 1, s, e, 0)
+                count += e - s
+    return out, bg, count
+
+
 def build_alpha(
     arr: np.ndarray,
     opts: CutoutOptions | None = None,
     bg_color: tuple[int, int, int] | None = None,
-) -> tuple[np.ndarray, tuple[int, int, int], int]:
+    *,
+    tiled: bool = False,
+):
     """算出 alpha 通道。
 
-    返回 (alpha uint8, 背景色, 去掉的连通域数)。
+    返回 (alpha, 背景色, 去掉的连通域数)。
     alpha: 255=保留，0=透明。
+
+    ``tiled=True`` 时返回 ``TiledMask`` 而不是 ndarray —— 超大图用，
+    只存"被碰过的块"，避免整图驻留。
     """
     o = opts or CutoutOptions()
     o.validate()
-    rgb = _to_rgb(arr)
-    h, w = rgb.shape[:2]
+    h, w = _shape_of(arr)
     if h < 3 or w < 3:
-        return np.full((h, w), 255, np.uint8), (0, 0, 0), 0
+        alpha = np.full((h, w), 255, np.uint8)
+        return alpha, (0, 0, 0), 0
 
-    bg = bg_color if bg_color is not None else estimate_background(rgb)
+    bg = bg_color if bg_color is not None else estimate_background(arr)
+
+    if tiled:
+        return _build_alpha_tiled(arr, o, bg, h, w)
+
+    rgb = _to_rgb(arr)
     # 各通道最大差 <= 容差 → "像背景"
     diff = np.abs(rgb.astype(np.int16) - np.asarray(bg, np.int16))
     mask = diff.max(axis=2) <= int(o.tolerance)
@@ -285,6 +478,112 @@ def build_alpha(
         alpha[remove] = 0
 
     return alpha, bg, count
+
+
+def _build_alpha_tiled(arr, opts: CutoutOptions, bg, h: int, w: int):
+    """超大图：按行流式算 alpha，写进 TiledMask。
+
+    内存对比（10000² RGB）：
+        一次性：_to_rgb 复制 + diff 用 int16 → 中间数组约 900MB
+        流式  ：每次只处理 512 行 → 峰值约 50MB
+
+    代价：边缘连通判定要在"行带"之间传递状态。这里用**两遍扫描**：
+    第一遍算出每行的"背景段"；第二遍用并查集在行之间合并段，
+    只保留与边界连通的段。
+    """
+    from .tiled_mask import TiledMask
+
+    # ---- 第一遍：逐行算"像背景"的段 ----
+    row_runs: list[list[tuple[int, int]]] = []
+    band = 512
+    bgv = np.asarray(bg, np.int16)
+    tol = int(opts.tolerance)
+    for y0 in range(0, h, band):
+        y1 = min(h, y0 + band)
+        rgb = _row_view(arr, y0, y1)
+        diff = np.abs(rgb.astype(np.int16) - bgv)
+        m = diff.max(axis=2) <= tol
+        for i in range(m.shape[0]):
+            row = m[i]
+            if not row.any():
+                row_runs.append([])
+                continue
+            d = np.diff(np.concatenate(([0], row.astype(np.uint8), [0])))
+            e = np.flatnonzero(d)
+            row_runs.append([(int(e[k]), int(e[k + 1])) for k in range(0, len(e), 2)])
+
+    # ---- 第二遍：跨行合并段，标记与边界连通的 ----
+    parent = [0]
+
+    def find(x: int) -> int:
+        r = x
+        while parent[r] != r:
+            r = parent[r]
+        while parent[x] != r:
+            parent[x], x = r, parent[x]
+        return r
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    labels: list[list[tuple[int, int, int]]] = []
+    nxt = 1
+    prev: list[tuple[int, int, int]] = []
+    for runs in row_runs:
+        cur: list[tuple[int, int, int]] = []
+        for s, e in runs:
+            lab = 0
+            for ps, pe, pl in prev:
+                if s < pe and ps < e:
+                    if lab == 0:
+                        lab = pl
+                    else:
+                        union(lab, pl)
+            if lab == 0:
+                lab = nxt
+                parent.append(lab)
+                nxt += 1
+            cur.append((s, e, lab))
+        labels.append(cur)
+        prev = cur
+
+    # 与边界连通的根
+    roots = set()
+    if labels:
+        for s, e, lab in labels[0]:
+            roots.add(find(lab))
+        for s, e, lab in labels[-1]:
+            roots.add(find(lab))
+        for yi, cur in enumerate(labels):
+            if yi in (0, len(labels) - 1):
+                continue
+            if cur:
+                roots.add(find(cur[0][2]))
+            if cur:
+                roots.add(find(cur[-1][2]))
+
+    # ---- 写进 TiledMask ----
+    out = TiledMask(h, w, fill=255)
+    count = 0
+    if opts.edge_only:
+        for yi, cur in enumerate(labels):
+            for s, e, lab in cur:
+                if find(lab) in roots:
+                    out.fill_rect(yi, yi + 1, s, e, 0)
+                    count += e - s
+    else:
+        # 激进模式：所有段都去掉
+        for yi, cur in enumerate(labels):
+            for s, e, lab in cur:
+                out.fill_rect(yi, yi + 1, s, e, 0)
+                count += e - s
+
+    return out, bg, count
 
 
 def remove_background(

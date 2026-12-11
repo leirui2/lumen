@@ -240,6 +240,82 @@ scene = self.mapToScene(p)
 > **教训**：Qt 的 C++ API 有隐式 `QPointF → QPoint` 转换，PySide6 **没有**。
 > 凡是 C++ 里能直接传的类型，PySide6 里都要先显式转换。
 
+### 3.10 🔴 流式处理必须传「工厂」而不是生成器
+
+**症状**：`build_alpha_streaming(src.read_bands(512), opts)` 报
+`ValueError: not enough values to unpack (expected 3, got 2)`。
+
+**根因**：第一版实现把生成器产出的**所有行带都存进 `edge_rows`**，
+等于整图驻留 —— 流式就白做了。而且背景色要从**边框**估，
+边框（下边界）在流的末尾，所以必须扫两遍；生成器只能消费一次。
+
+**修法**：参数改成 `band_factory`（可调用对象），每次调用重开一次流：
+
+```python
+build_alpha_streaming(lambda: src.read_bands(512), opts)
+```
+
+`tests/test_streaming_cutout.py::test_streaming_consumes_stream_twice`
+断言 `factory()` 被调用**恰好 2 次**；
+`test_streaming_does_not_hold_all_bands` 断言源码里不再有 `edge_rows`。
+
+### 3.11 🔴 TiledMask 不是 ndarray：`alpha == 0` 恒为 False
+
+**症状**：6000² 走流式后，信息栏显示「透明 **0.0%**」，
+但实际去掉的像素是 3200 万。
+
+**根因**：`_update_info` 里写的是 `np.count_nonzero(alpha == 0)`。
+`TiledMask` 没有实现 `__eq__`，`alpha == 0` 退化成**对象比较**返回 `False`，
+`count_nonzero(False)` = 0。
+
+**修法**：按能力分派 —— 有 `count_zero()` 就走它：
+
+```python
+if hasattr(alpha, "count_zero"):
+    transparent = int(alpha.count_zero())
+else:
+    transparent = int(np.count_nonzero(alpha == 0))
+```
+
+> **教训**：鸭子类型对象（`TiledMask` 冒充 ndarray）不能直接套 ndarray 的
+> 表达式。凡是"看起来像数组但不是"的对象，都要显式检查能力。
+
+### 3.12 🔴 降采样索引在同一 tile 内不连续
+
+**症状**：`_read_tiled_preview` 报
+`could not broadcast input array from shape (1021,) into shape (239,)`。
+
+**根因**：预览的列索引 `xi` 是**等距采样**（`0, 3, 6, 9, ...`），
+同一 tile 内的索引不连续。第一版按 `[c0:c1]` 切连续区间，切出来 1021 个
+元素，而目标只有 239 个。
+
+**修法**：按**索引数组**取，不按区间切：
+
+```python
+out[i, k:k2] = tile[row_in_tile, col_in[k:k2]]   # col_in 是取模后的索引数组
+```
+
+### 3.13 🔴 判断"是否大图"要用源文件尺寸，不能用传入的数组
+
+**症状**：6000² 的图传进抠图对话框，仍然走普通路径（掩码是 ndarray 不是
+TiledMask），内存照样爆。
+
+**根因**：主窗口为了省内存，传进来的 `rgb` 是**降采样后的 1400²**。
+`_build_mask` 用 `self._src.shape` 判断像素数，永远只有 196 万，
+永远达不到 1200 万的阈值。
+
+**修法**：优先用 `self._source.meta.width/height`（源文件真实尺寸）：
+
+```python
+if self._source is not None:
+    m = getattr(self._source, "meta", None)
+    if m is not None and m.width and m.height:
+        h, w = int(m.height), int(m.width)
+```
+
+> **教训**：凡是"按尺寸决定策略"的逻辑，判断依据必须是**原始尺寸**，
+> 不是为了省内存而降采样后的那份。
+
 ---
 
 ## 4. DICOM

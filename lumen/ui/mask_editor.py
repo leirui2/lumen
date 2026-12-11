@@ -54,7 +54,7 @@ class MaskEditorView(ImageView):
         self.setMouseTracking(True)
 
         self._rgb_full: np.ndarray | None = None    # (H,W,3) uint8 原图
-        self._alpha_full: np.ndarray | None = None  # (H,W) uint8 掩码
+        self._alpha_full = None                     # (H,W) uint8 或 TiledMask
         self._rgb_prev: np.ndarray | None = None    # 降采样预览的 RGB
         self._alpha_prev: np.ndarray | None = None  # 降采样预览的掩码
 
@@ -63,27 +63,103 @@ class MaskEditorView(ImageView):
         self._drawing = False
 
     # ---- 数据 ----------------------------------------------------------
-    def set_image(self, rgb: np.ndarray, alpha: np.ndarray) -> None:
-        """设置原图与掩码（全分辨率），并建立预览。"""
+    def set_image(self, rgb: np.ndarray, alpha) -> None:
+        """设置原图与掩码，并建立预览。
+
+        ``alpha`` 可以是普通 ndarray，也可以是 ``TiledMask``（超大图）。
+
+        🔴 ``rgb`` 允许**已经是降采样的预览尺寸**（流式路径就是这样：
+        全分辨率 RGB 根本不在内存里）。判断依据是尺寸是否与 alpha 一致 ——
+        不一致就说明 rgb 已经是预览图，直接用，不再二次采样。
+        """
         self._rgb_full = np.ascontiguousarray(rgb)
-        self._alpha_full = np.ascontiguousarray(alpha)
+        self._alpha_full = alpha
         self._rebuild_preview()
         self._apply_preview()
 
+    def _alpha_shape(self) -> tuple[int, int]:
+        if self._alpha_full is None:
+            return 0, 0
+        return self._alpha_full.shape
+
+    def _alpha_is_tiled(self) -> bool:
+        from ..core.tiled_mask import TiledMask
+        return isinstance(self._alpha_full, TiledMask)
+
     def _rebuild_preview(self) -> None:
-        """重建降采样预览（RGB + 掩码）。"""
+        """重建降采样预览（RGB + 掩码）。
+
+        两种情形：
+        1. rgb 是全分辨率 → 按 scale 抽样；
+        2. rgb 已经是预览尺寸（流式路径：全分辨率 RGB 不在内存）→ 直接用。
+
+        超大图走 TiledMask 时，只读**需要的块**来拼预览，不全量展开。
+        """
         assert self._rgb_full is not None and self._alpha_full is not None
-        h, w = self._alpha_full.shape[:2]
+        h, w = self._alpha_shape()
         scale = min(1.0, PREVIEW_MAX / max(h, w))
-        if scale < 1.0:
-            yi = (np.arange(int(h * scale))).astype(np.intp)
-            xi = (np.arange(int(w * scale))).astype(np.intp)
+        ph, pw = (int(h * scale), int(w * scale)) if scale < 1.0 else (h, w)
+
+        # ---- RGB ----
+        rh, rw = self._rgb_full.shape[:2]
+        if (rh, rw) == (ph, pw):
+            # rgb 已经是预览尺寸，直接用（流式路径）
+            self._rgb_prev = self._rgb_full
+        elif scale < 1.0:
+            yi = (np.arange(ph)).astype(np.intp)
+            xi = (np.arange(pw)).astype(np.intp)
             self._rgb_prev = np.ascontiguousarray(self._rgb_full[yi][:, xi])
-            self._alpha_prev = np.ascontiguousarray(self._alpha_full[yi][:, xi])
         else:
             self._rgb_prev = self._rgb_full
+
+        # ---- 掩码 ----
+        if self._alpha_is_tiled():
+            yi = (np.arange(ph) / scale).astype(np.intp) if scale < 1.0 \
+                else np.arange(ph, dtype=np.intp)
+            xi = (np.arange(pw) / scale).astype(np.intp) if scale < 1.0 \
+                else np.arange(pw, dtype=np.intp)
+            self._alpha_prev = self._read_tiled_preview(yi, xi)
+        elif scale < 1.0:
+            yi = (np.arange(ph) / scale).astype(np.intp)
+            xi = (np.arange(pw) / scale).astype(np.intp)
+            self._alpha_prev = np.ascontiguousarray(self._alpha_full[yi][:, xi])
+        else:
             self._alpha_prev = self._alpha_full
+
         self._prev_scale = scale
+        self._preview_shape = (ph, pw)
+
+    def _read_tiled_preview(self, yi: np.ndarray, xi: np.ndarray) -> np.ndarray:
+        """从 TiledMask 里取预览。
+
+        逐像素读 tile 太慢（10000² 预览要读 196 万次）。
+        做法：把预览行**按源图行分组**，同一源行的所有列一次性从
+        对应的块里取 —— 复杂度降到"块数次"而不是"像素次"。
+
+        ⚠️ xi 是降采样后的等距索引，同一块内的索引**不连续**
+        （是 c0, c0+step, ... 而不是 c0..c1），所以必须按索引数组取，
+        不能切成连续区间 —— 第一版按区间切，直接 broadcast 报错。
+        """
+        from ..core.tiled_mask import TILE
+        out = np.full((yi.size, xi.size), 255, np.uint8)
+        src = self._alpha_full
+        col_tile = (xi // TILE).astype(np.intp)
+        col_in = (xi % TILE).astype(np.intp)
+        for i in range(yi.size):
+            sy = int(yi[i])
+            ty = sy // TILE
+            row_in_tile = sy % TILE
+            k = 0
+            while k < xi.size:
+                t0 = col_tile[k]
+                k2 = k
+                while k2 < xi.size and col_tile[k2] == t0:
+                    k2 += 1
+                tile = src._get_tile(ty, int(t0))
+                # 同一块内按索引取（索引不连续）
+                out[i, k:k2] = tile[row_in_tile, col_in[k:k2]]
+                k = k2
+        return out
 
     def _apply_preview(self) -> None:
         """把预览贴到画面上。"""
@@ -115,8 +191,22 @@ class MaskEditorView(ImageView):
     def brush_px(self) -> int:
         return self._brush_px
 
-    def alpha_full(self) -> np.ndarray | None:
+    def alpha_full(self):
+        """全分辨率掩码（ndarray 或 TiledMask）。"""
         return self._alpha_full
+
+    def alpha_array(self) -> np.ndarray | None:
+        """全分辨率掩码的 ndarray 形式（保存时用）。
+
+        TiledMask 会被完整展开 —— 保存本来就要写整张图，
+        这时一次性展开比反复读块快。
+        """
+        a = self._alpha_full
+        if a is None:
+            return None
+        if self._alpha_is_tiled():
+            return a.to_array()
+        return a
 
     # ---- 坐标换算 ------------------------------------------------------
     def _view_to_image(self, view_pos) -> tuple[float, float]:
@@ -159,7 +249,7 @@ class MaskEditorView(ImageView):
         if self._alpha_full is None:
             return
         ix, iy = self._view_to_image(view_pos)
-        h, w = self._alpha_full.shape[:2]
+        h, w = self._alpha_shape()
         ix, iy = int(round(ix)), int(round(iy))
         if ix < 0 or iy < 0 or ix >= w or iy >= h:
             return
@@ -174,11 +264,21 @@ class MaskEditorView(ImageView):
         disk = ((xx - ix) ** 2 + (yy - iy) ** 2) <= r * r
 
         val = 0 if self._tool == self.ERASE else 255
-        region = self._alpha_full[y0:y1, x0:x1]
-        before = region.copy()
-        region[disk] = val
-        if np.array_equal(before, region):
-            return
+
+        if self._alpha_is_tiled():
+            # TiledMask：读一块 → 改 → 写回（只碰这一块）
+            before = self._alpha_full.copy_rect(y0, y1, c0=x0, c1=x1)
+            region = before.copy()
+            region[disk] = val
+            if np.array_equal(before, region):
+                return
+            self._alpha_full.restore_rect(y0, y1, x0, x1, region)
+        else:
+            region = self._alpha_full[y0:y1, x0:x1]
+            before = region.copy()
+            region[disk] = val
+            if np.array_equal(before, region):
+                return
 
         # 🔴 撤销栈必须拿到**修改前**的像素。
         # 之前是在这里 copy 了一份 before 但没发出去，对话框存的是
@@ -188,6 +288,7 @@ class MaskEditorView(ImageView):
         self._sync_preview_region(x0, y0, x1 - x0, y1 - y0)
         self.viewport().update()
         self.maskChanged.emit(QRect(x0, y0, x1 - x0, y1 - y0))
+
     def _sync_preview_region(self, ix: int, iy: int, iw: int, ih: int) -> None:
         """把全分辨率掩码的变化同步到降采样预览。
 

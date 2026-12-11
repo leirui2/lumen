@@ -131,6 +131,42 @@ class RasterSource(ImageSource):
             size_bytes=self.path.stat().st_size, extra={"vector": True},
         )
 
+    # ---- 大图按行读取 --------------------------------------------------
+    def read_bands(self, band: int = 512):
+        """逐行带读像素（生成器），用于超大图的流式处理。
+
+        为什么要这个：``read()`` 会把整张图解进内存，10000² 的 RGB 就是
+        286MB，再算掩码还要再来一份 int16 中间数组（572MB）→ 直接爆。
+
+        这里用 Pillow 的 ``crop`` 按行带取，**源图不整份驻留**：
+        10000² 的峰值只多一个行带（512×10000×3 = 15MB）。
+
+        产出 (y0, y1, rgb_uint8) 三元组，rgb 是 (行数, W, 3)。
+        """
+        import numpy as np
+
+        try:
+            im = Image.open(self.path)
+        except Exception as exc:
+            raise UnsupportedFormat(f"无法打开 {self.path}: {exc}") from exc
+        try:
+            w, h = im.size
+            # 统一成 RGB（去掉调色板/灰度等）
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            for y0 in range(0, h, int(band)):
+                y1 = min(h, y0 + int(band))
+                crop = im.crop((0, y0, w, y1))
+                arr = np.asarray(crop, dtype=np.uint8)
+                if arr.ndim == 2:
+                    arr = np.repeat(arr[:, :, None], 3, axis=2)
+                yield y0, y1, arr
+        finally:
+            try:
+                im.close()
+            except Exception:
+                pass
+
     # ---- 像素 ----------------------------------------------------------
     def read(self, index: int = 0, target_w: int | None = None) -> np.ndarray:
         if self._svg:
