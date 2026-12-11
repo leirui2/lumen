@@ -99,6 +99,15 @@ def _install_excepthook(app: QApplication) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
 
+    # ---- 无窗口的子命令：必须在创建 QApplication **之前**处理 ----
+    #
+    # 🔴 踩过的坑：--version 原来放在 QApplication 创建之后，于是
+    # windowed 模式下（打包成无控制台的 exe）print 无处输出，
+    # 进程直接进 GUI 事件循环**永远不退出** —— 自动化脚本调用
+    # `Lumen.exe --version` 会挂死（实测等了 120 秒超时）。
+    #
+    # 修法：所有"报告信息然后退出"的子命令都在 QApplication 之前跑。
+
     # --register-associations / --unregister-associations：
     # 给安装器/脚本用的无窗口入口。注册完就退出，不启动 GUI。
     if "--register-associations" in argv or "--unregister-associations" in argv:
@@ -116,29 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0 if ok > 0 or not errors else 1
 
-    if sys.platform == "win32":
-        # 让任务栏图标用的是自己的 AppUserModelID
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lumen.Viewer")
-        except Exception:
-            pass
-        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
-
-    app = QApplication(argv)
-    app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_DISPLAY_NAME)
-    app.setOrganizationName(APP_NAME)
-    app.setApplicationVersion(__version__)
-    app.setStyle("Fusion")
-    app.setStyleSheet(DARK_QSS)
-    app.setWindowIcon(make_icon())
-
-    _install_excepthook(app)
-
     # --version：不打窗口，直接报告版本后退出。
-    # 打包成 windowed exe 时 stdout 不可见，所以同时写一份到文件，
-    # 并在有控制台的情况下打印 —— 这是排查"版本号对不对"最可靠的手段。
+    # 打包成 windowed exe 时 stdout 不可见，所以同时写一份到文件。
     if "--version" in argv or "-V" in argv:
         from . import APP_VERSION_DISPLAY
         from .core import updater
@@ -159,6 +147,26 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         return 0
+
+    if sys.platform == "win32":
+        # 让任务栏图标用的是自己的 AppUserModelID
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lumen.Viewer")
+        except Exception:
+            pass
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+
+    app = QApplication(argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
+    app.setOrganizationName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_QSS)
+    app.setWindowIcon(make_icon())
+
+    _install_excepthook(app)
 
     # ---- 单实例 --------------------------------------------------------
     # 为什么必须做：关闭按钮会把窗口收进托盘（进程仍在），此时再点图标
