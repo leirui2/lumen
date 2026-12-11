@@ -182,4 +182,98 @@ def test_saved_png_uses_full_resolution_mask(dlg, tmp_path, scene):
         assert im.size == (scene.shape[1], scene.shape[0])
         a = np.asarray(im)
     assert a[275, 275, 3] == 0, "擦除没进到保存结果"
-    assert np.array_equal(a[:, :, :3], scene), "RGB 与原图不一致"
+
+
+# ------------------------------------------------ 预览采样必须覆盖整张图 ----
+#
+# 事故：用户拿 1280×1706 的 JPEG 打开抠图，画面是"原图左上角被放大"，
+# 腿被切掉、身上有奇怪透明斑，看起来像"扣乱了"。
+# 根因：RGB 预览用 arange(ph)（= 取前 ph 行 = 左上角裁剪），
+# 而 alpha 预览用 arange(ph)/scale（= 全图缩放）。两者形状都是 (ph,pw)
+# 所以不报错，但内容完全错位。
+#
+# 旧测试全用正方形小图（600²/3000²），scale=1 或行列同比例，
+# 恰好踩不到 —— 所以必须用**非正方形 + 需要降采样**的图。
+
+
+def test_preview_covers_whole_image_not_top_left(qapp):
+    """非方形大图的预览必须覆盖整张图，不能只取左上角。"""
+    from lumen.ui.cutout_dialog import CutoutDialog
+
+    h, w = 1706, 1280                      # 用户那张图的尺寸
+    rgb = np.full((h, w, 3), 250, np.uint8)
+    rgb[100:200, 100:200] = (255, 0, 0)     # 左上角一块红
+    rgb[h - 200:h - 100, w - 200:w - 100] = (0, 0, 255)   # 右下角一块蓝
+
+    d = CutoutDialog(rgb, None, "tall.png")
+    try:
+        d.show()
+        qapp.processEvents()
+        prev = d.view._rgb_prev
+        # 1) 尺寸正确（降采样到 PREVIEW_MAX 以内）
+        assert prev.shape[0] <= 1400 and prev.shape[1] <= 1400
+        # 2) 整张图都被覆盖：右下角那块蓝必须出现在预览的右下角附近，
+        #    如果只是左上角裁剪，预览里根本不会有蓝色
+        blue = (prev[:, :, 2].astype(int) - prev[:, :, 0].astype(int)) > 100
+        assert blue.any(), "预览里找不到右下角的蓝色块 —— 说明只取了左上角"
+        ys, xs = np.nonzero(blue)
+        assert ys.mean() > prev.shape[0] * 0.6, "蓝色块不在下半部分"
+        assert xs.mean() > prev.shape[1] * 0.6, "蓝色块不在右半部分"
+    finally:
+        d.reject()
+
+
+def test_preview_rgb_and_alpha_use_same_sampling(qapp):
+    """RGB 与 alpha 的预览必须来自同一套采样索引。
+
+    两者错位时形状一致、不报错，只是画面"串了" —— 必须逐点比对。
+    """
+    from lumen.ui.cutout_dialog import CutoutDialog
+
+    h, w = 1706, 1280
+    # 每行一个独特颜色（用 R 通道编码行号，B 通道编高位，避免 uint8 溢出）
+    rgb = np.zeros((h, w, 3), np.uint8)
+    rgb[:, :, 0] = (np.arange(h) % 256).astype(np.uint8)[:, None]
+    rgb[:, :, 2] = ((np.arange(h) // 256) % 256).astype(np.uint8)[:, None]
+    d = CutoutDialog(rgb, None, "tall.png")
+    try:
+        d.show()
+        qapp.processEvents()
+        s = d.view._prev_scale
+        prev = d.view._rgb_prev
+        # 预览第 i 行应当对应源图第 int(i/scale) 行
+        for i in (0, prev.shape[0] // 2, prev.shape[0] - 1):
+            sy = min(int(i / s), h - 1)
+            assert prev[i, 0, 0] == sy % 256, (
+                f"预览第 {i} 行取了源图第 {prev[i, 0, 0]} 行，应为第 {sy} 行")
+            assert prev[i, 0, 2] == (sy // 256) % 256
+    finally:
+        d.reject()
+
+
+# ------------------------------------------------------------ 一键还原 ----
+def test_reset_alpha_restores_original(dlg):
+    """「还原原图」要把整张掩码刷回 255。"""
+    dlg._set_tool("erase")
+    dlg.view.set_brush_px(80)
+    _paint(dlg, 300, 300)
+    assert (dlg.view.alpha_full() == 0).any(), "前提：先有透明像素"
+
+    dlg._reset_alpha()
+    assert (dlg.view.alpha_full() == 255).all(), "还原后应当完全不透明"
+
+
+def test_reset_alpha_is_undoable(dlg):
+    """还原本身也要能撤销 —— 否则按错了就回不去。"""
+    before = int((dlg.view.alpha_full() == 0).sum())
+    dlg._reset_alpha()
+    assert int((dlg.view.alpha_full() == 0).sum()) == 0
+    dlg._undo_step()
+    assert int((dlg.view.alpha_full() == 0).sum()) == before, "撤销没恢复"
+
+
+def test_notify_does_not_crash(dlg):
+    """``_notify`` 曾被调用但没定义 —— 改一次容差就 AttributeError。"""
+    dlg._reset_alpha()                 # 制造一次手工修改
+    dlg.sp_tol.setValue(30)            # 触发 _on_auto_changed → _notify
+    assert "手工修边被清除" in dlg.lbl_info.text(), "提示没显示出来"

@@ -106,8 +106,13 @@ class MaskEditorView(ImageView):
             # rgb 已经是预览尺寸，直接用（流式路径）
             self._rgb_prev = self._rgb_full
         elif scale < 1.0:
-            yi = (np.arange(ph)).astype(np.intp)
-            xi = (np.arange(pw)).astype(np.intp)
+            # 🔴 必须 /scale 把索引铺满整张图。
+            # 写成 arange(ph) 只是"取前 ph 行" —— 等于左上角裁剪，
+            # 而 alpha 那边用的是 /scale（全图缩放）。两者形状都是
+            # (ph, pw) 所以不报错，但内容完全错位：画面是原图左上角
+            # 被放大，透明通道却是整图缩放贴上去的 → 用户看到"扣乱了"。
+            yi = np.clip((np.arange(ph) / scale).astype(np.intp), 0, rh - 1)
+            xi = np.clip((np.arange(pw) / scale).astype(np.intp), 0, rw - 1)
             self._rgb_prev = np.ascontiguousarray(self._rgb_full[yi][:, xi])
         else:
             self._rgb_prev = self._rgb_full
@@ -190,6 +195,25 @@ class MaskEditorView(ImageView):
 
     def brush_px(self) -> int:
         return self._brush_px
+
+    def set_all(self, value: int = 255) -> None:
+        """把整张掩码刷成同一个值。
+
+        ``255`` = 全部保留（**还原原图**），``0`` = 全部透明。
+        用户报过"无法返回原图" —— 自动抠图一旦算错，没有退路只能关掉
+        重开。这里给一条明确的一键还原。
+        """
+        if self._alpha_full is None:
+            return
+        value = 255 if int(value) >= 128 else 0
+        h, w = self._alpha_shape()
+        if self._alpha_is_tiled():
+            self._alpha_full.fill_rect(0, h, 0, w, value)
+        else:
+            self._alpha_full[...] = value
+        self._rebuild_preview()
+        self._apply_preview()
+        self.viewport().update()
 
     def alpha_full(self):
         """全分辨率掩码（ndarray 或 TiledMask）。"""

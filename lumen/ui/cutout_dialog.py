@@ -50,6 +50,7 @@ class CutoutDialog(QDialog):
         self._source_name = source_name
         self._undo: list[tuple[QRect, np.ndarray]] = []
         self._redo: list[tuple[QRect, np.ndarray]] = []
+        self._toast = ""          # 信息栏临时提示（_notify 用）
 
         self._build()
         if self._src is not None:
@@ -96,6 +97,12 @@ class CutoutDialog(QDialog):
         self.btn_redo = QPushButton("重做 (Ctrl+Y)")
         self.btn_redo.clicked.connect(self._redo_step)
         ht.addWidget(self.btn_redo)
+        ht.addSpacing(12)
+        # 一键还原：自动抠图算错时不用关窗口重开（用户报过"无法返回原图"）
+        self.btn_reset = QPushButton("还原原图 (R)")
+        self.btn_reset.setToolTip("把整张掩码恢复成「全部不透明」，即完全不抠图")
+        self.btn_reset.clicked.connect(self._reset_alpha)
+        ht.addWidget(self.btn_reset)
         ht.addStretch(1)
         root.addWidget(g_tool)
 
@@ -199,12 +206,56 @@ class CutoutDialog(QDialog):
         return alpha, bg, count
 
     def _on_auto_changed(self) -> None:
-        """自动参数变了 → 重算（手工修边会被清除，要提示）。"""
-        if self._undo:
-            self._notify("自动参数已改，手工修边被清除")
+        """自动参数变了 → 重算（手工修边会被清除，要提示）。
+
+        ⚠️ 顺序要紧：先 ``_recompute()``（它会调 ``_update_info`` 覆盖信息栏），
+        再 ``_notify`` 追加提示。反过来的话提示会被立刻冲掉 —— 第一版就是
+        先 notify 后 recompute，改容差时用户什么提示都看不到。
+        """
+        had_edits = bool(self._undo)
         self._recompute()
+        if had_edits:
+            self._notify("自动参数已改，手工修边被清除")
+
+    def _notify(self, text: str) -> None:
+        """底部信息栏临时提示（不弹框，避免打断涂抹）。
+
+        🔴 这个方法之前只被调用、没被定义 —— 改一次容差就 AttributeError。
+        现在补上：追加到信息栏末尾，3 秒后由下一次 _update_info 覆盖。
+        """
+        self._toast = text
+        base = self.lbl_info.text().split("　·　")
+        if text not in base:
+            self.lbl_info.setText("　·　".join([*base, text]))
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(3000, self._clear_toast)
+
+    def _clear_toast(self) -> None:
+        self._toast = ""
+        self._update_info()
 
     # ---------------- 手动修边 ----------------
+    def _reset_alpha(self) -> None:
+        """一键还原：整张掩码刷成 255（= 完全不抠图，显示原图）。
+
+        用户报过"扣乱了而且无法返回原图" —— 之前唯一的退路是关掉重开。
+        这里先把当前掩码压进撤销栈，再整体刷白，这样还原本身也能撤销。
+        """
+        alpha = self.view.alpha_full()
+        if alpha is None:
+            return
+        h, w = alpha.shape[:2]
+        before = alpha.copy() if not hasattr(alpha, "copy_rect") \
+            else alpha.copy_rect(0, h, 0, w)
+        self._undo.append((QRect(0, 0, w, h), np.array(before, copy=True)))
+        if len(self._undo) > 60:
+            self._undo.pop(0)
+        self._redo.clear()
+        self.view.set_all(255)
+        self._update_buttons()
+        self._update_info()
+        self._notify("已还原为原图（可用撤销回来）")
+
     def _set_tool(self, tool: str) -> None:
         self.view.set_tool(tool)
         self.btn_erase.setChecked(tool == "erase")
@@ -331,6 +382,10 @@ class CutoutDialog(QDialog):
             return
         if key == Qt.Key.Key_Y and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self._redo_step()
+            event.accept()
+            return
+        if key == Qt.Key.Key_R and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self._reset_alpha()
             event.accept()
             return
         super().keyPressEvent(event)
