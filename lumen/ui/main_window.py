@@ -10,9 +10,10 @@ from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
                                QMenu, QMessageBox, QSplitter, QStackedLayout,
-                               QSystemTrayIcon, QWidget)
+                               QSystemTrayIcon, QToolButton, QWidget)
 
-from ..config import settings
+from ..config import (add_recent_folder, clear_recent_folders,
+                      recent_folders, settings)
 from ..core.convert import has_transparency, to_qimage
 from ..core.errors import DecoderUnavailable, LumenError
 from ..core.registry import ALL_EXT, open_source
@@ -66,6 +67,9 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._tray_hint_shown = False
         self._quitting = False
+        # 仅首领窗口进程持有单实例守卫；新开的窗口不碰它，也不跑启动更新检查
+        self._is_primary = True
+        self._peer_windows: list[MainWindow] = []
 
         # ---- 中央：叠一层提示文字 --------------------------------------
         self.view = ImageView()
@@ -110,6 +114,7 @@ class MainWindow(QMainWindow):
         self.file_panel.fileActivated.connect(self.open_path)
 
         self._restore_geometry()
+        self._restore_geometry = lambda: None   # 新窗口不再重复覆盖位置
         self._show_welcome()
         self._setup_tray()
         try:
@@ -130,6 +135,9 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.act_open = self._act("打开文件", self.open_file_dialog, "Ctrl+O", "打开单个文件")
         self.act_open_dir = self._act("打开文件夹", self.open_folder_dialog, "Ctrl+Shift+O", "打开整个文件夹")
+        self.act_open_new = self._act("在新窗口打开…", self.open_new_window_dialog,
+                                      "Ctrl+Shift+N", "把选择的文件/文件夹放进新窗口，保留当前会话")
+        self.act_open_new.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
         self.act_prev = self._act("◀ 上一张", lambda: self._step(-1), "PgUp", "上一张 (PgUp / ←)")
         self.act_next = self._act("下一张 ▶", lambda: self._step(1), "PgDown", "下一张 (PgDown / →)")
         self.act_fit = self._act("适应窗口", self._fit, "0", "缩放到适合窗口 (0)")
@@ -175,8 +183,18 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setIconSize(QSize(16, 16))
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        for a in (self.act_open, self.act_open_dir):
-            tb.addAction(a)
+        tb.addAction(self.act_open)
+        # 「打开文件夹」带近期目录下拉：左键直接打开对话框，下拉箭头选最近用过的
+        btn_dir = QToolButton(self)
+        btn_dir.setDefaultAction(self.act_open_dir)
+        btn_dir.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._dir_menu = QMenu(btn_dir)
+        self._dir_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        btn_dir.setMenu(self._dir_menu)
+        self._dir_button = btn_dir
+        self._rebuild_recent_menu()
+        tb.addWidget(btn_dir)
+        tb.addAction(self.act_open_new)
         tb.addSeparator()
         tb.addAction(self.act_export)
         tb.addAction(self.act_export_all)
@@ -201,6 +219,7 @@ class MainWindow(QMainWindow):
         m_file = mb.addMenu("文件(&F)")
         m_file.addAction(self.act_open)
         m_file.addAction(self.act_open_dir)
+        m_file.addAction(self.act_open_new)
         m_file.addSeparator()
         m_file.addAction(self.act_export)
         m_file.addAction(self.act_export_all)
@@ -245,17 +264,145 @@ class MainWindow(QMainWindow):
         start = str(self.file_panel.folder() or Path.home())
         path, _ = QFileDialog.getOpenFileName(self, "打开文件", start, FILE_FILTER)
         if path:
-            self.open_path(path)
+            p = Path(path)
+            cur = self.file_panel.folder()
+            try:
+                same = cur is not None and cur.resolve() == p.parent.resolve()
+            except Exception:
+                same = cur == p.parent
+            if cur is not None and not same:
+                self.open_in_new_window(p)
+            else:
+                self.open_path(p)
 
     def open_folder_dialog(self) -> None:
         start = str(self.file_panel.folder() or Path.home())
         d = QFileDialog.getExistingDirectory(self, "打开文件夹", start)
         if d:
-            self.open_path(d)
+            self._open_folder_keeping_session(Path(d))
+
+    # ---- 近期目录 + 新窗口 ---------------------------------------------
+    def _close_child_windows(self) -> None:
+        for w in self._top_windows():
+            if w is self:
+                continue
+            try:
+                w._quitting = True
+                w._is_primary = False
+                w.close()
+            except Exception:
+                pass
+        self._peer_windows = []
+
+    def _rebuild_recent_menu(self) -> None:
+        """刷新「近期打开的文件夹」下拉菜单。"""
+        menu = getattr(self, "_dir_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        items = recent_folders()
+        if not items:
+            act = menu.addAction("（还没有近期文件夹）")
+            act.setEnabled(False)
+        else:
+            for d in items:
+                a = menu.addAction(d)
+                a.setToolTip(d)
+                a.triggered.connect(lambda _=False, d=d: self._open_folder_keeping_session(Path(d)))
+        menu.addSeparator()
+        act_new = menu.addAction("浏览文件夹…")
+        act_new.triggered.connect(self.open_folder_dialog)
+        act_new2 = menu.addAction("在新窗口浏览文件夹…")
+        act_new2.triggered.connect(lambda: self.open_new_window_dialog(folder_only=True))
+        act_clear = menu.addAction("清除近期记录")
+        act_clear.triggered.connect(self._clear_recent)
+        act_clear.setEnabled(bool(items))
+
+    def _clear_recent(self) -> None:
+        clear_recent_folders()
+        self._rebuild_recent_menu()
+
+    def _open_folder_keeping_session(self, p: Path) -> None:
+        """打开一个文件夹；若当前窗口已经浏览着别的文件夹，则开新窗口，不覆盖当前会话。"""
+        cur = self.file_panel.folder()
+        try:
+            same = cur is not None and cur.resolve() == p.resolve()
+        except Exception:
+            same = cur == p
+        add_recent_folder(str(p))
+        if cur is not None and not same:
+            self.open_in_new_window(p)
+        else:
+            self.open_path(p)
+        self._rebuild_recent_menu()
+
+    def open_in_new_window(self, path) -> "MainWindow":
+        """在新窗口打开 path（文件或文件夹），当前窗口的列表与图片保持不变。"""
+        p = Path(path)
+        if p.is_dir():
+            add_recent_folder(str(p))
+        w = self._spawn_window()
+        w.open_path(p)
+        return w
+
+    def _spawn_window(self) -> "MainWindow":
+        w = MainWindow()
+        w._is_primary = False
+        w._window_child = True
+        w._tray = None
+        # 新窗口沿用当前窗口位置附近，避免完全重叠
+        g = self.geometry()
+        w.move(g.x() + 36, g.y() + 36)
+        self._register_window(w)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+        # 关闭子窗时从登记表里摘掉，避免悬空引用
+        w.destroyed.connect(lambda _=None, w=w: self._unregister_window(w))
+        return w
+
+    def _register_window(self, w: "MainWindow") -> None:
+        lst = getattr(self, "_peer_windows", None)
+        if lst is None:
+            lst = []
+            self._peer_windows = lst
+        lst.append(w)
+
+    def _unregister_window(self, w: "MainWindow") -> None:
+        lst = getattr(self, "_peer_windows", None)
+        if lst is not None and w in lst:
+            lst.remove(w)
+
+    def _top_windows(self) -> list["MainWindow"]:
+        return [w for w in QApplication.topLevelWidgets()
+                if isinstance(w, MainWindow)]
+
+    def open_new_window_dialog(self, folder_only: bool = False) -> None:
+        start = str(self.file_panel.folder() or Path.home())
+        if folder_only:
+            d = QFileDialog.getExistingDirectory(self, "在新窗口打开文件夹", start)
+            if d:
+                self.open_in_new_window(Path(d))
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "在新窗口打开文件", start, FILE_FILTER)
+        if path:
+            self.open_in_new_window(Path(path))
+
+    def open_paths_in_new_window(self, paths: list) -> None:
+        files = [Path(p) for p in paths if Path(p).exists()]
+        if not files:
+            return
+        w = self._spawn_window()
+        if len(files) == 1:
+            w.open_path(files[0])
+        else:
+            w.open_path(files[0])
+            w._notify(f"已在新窗口载入 {len(files)} 个文件")
 
     def open_path(self, path) -> None:
         p = Path(path)
         if p.is_dir():
+            add_recent_folder(str(p))
             self.file_panel.set_folder(p)
             first = self.file_panel.first_path()
             if first is not None:
@@ -267,6 +414,10 @@ class MainWindow(QMainWindow):
         if not p.is_file():
             return
         if self.file_panel.folder() != p.parent:
+            # 同一次界面操作里另开窗口，不要覆盖当前会话
+            if getattr(self, "_redirect_to_new_window", False):
+                self.open_in_new_window(p)
+                return
             self.file_panel.set_folder(p.parent)
         self.file_panel.select_path(p)
         self._load_file(p)
@@ -849,6 +1000,10 @@ class MainWindow(QMainWindow):
         files = [Path(p) for p in paths if Path(p).exists()]
         if not files:
             return
+        # 已经有浏览会话时，不覆盖它：新请求放进新窗口
+        if self.file_panel.folder() is not None:
+            self.open_paths_in_new_window(paths)
+            return
         if len(files) == 1:
             self.open_path(files[0])
             return
@@ -900,6 +1055,8 @@ class MainWindow(QMainWindow):
     def quit_app(self) -> None:
         """真正退出（托盘菜单用）。区别于 close()，后者按设置可能只是隐藏。"""
         self._quitting = True
+        if self._is_primary:
+            self._close_child_windows()
         if self._tray is not None:
             self._tray.hide()
             self._tray = None
@@ -943,6 +1100,11 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         event.acceptProposedAction()
+        # 拖入内容时，若当前窗口已打开某个文件夹，新内容另开窗口，
+        # 不把正在浏览的图片列表冲掉。
+        if self.file_panel.folder() is not None:
+            self.open_paths_in_new_window(paths)
+            return
 
         dirs = [p for p in paths if p.is_dir()]
         if dirs:
@@ -991,13 +1153,15 @@ class MainWindow(QMainWindow):
             return
         self._close_source()
         self._save_geometry()
-        # 真正退出时释放单实例通道
-        g = getattr(self, "_single_guard", None)
-        if g is not None:
-            try:
-                g.close()
-            except Exception:
-                pass
+        # 真正退出时释放单实例通道（只由首领窗口负责）
+        if self._is_primary:
+            self._close_child_windows()
+            g = getattr(self, "_single_guard", None)
+            if g is not None:
+                try:
+                    g.close()
+                except Exception:
+                    pass
         super().closeEvent(event)
 
     def _restore_geometry(self) -> None:

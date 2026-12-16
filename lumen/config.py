@@ -24,6 +24,47 @@ def cache_dir() -> Path:
     return p
 
 
+def add_recent_folder(path: str, limit: int = 12) -> list[str]:
+    """把文件夹记入近期列表（置顶、去重、只留仍存在的目录），并写盘。"""
+    s = settings()
+    raw = s.get("recent_folders", [])
+    items = [str(x) for x in raw] if isinstance(raw, list) else []
+    if not path:
+        return items
+    try:
+        target = str(Path(path).resolve())
+    except Exception:
+        target = str(path)
+    out = [target]
+    for x in items:
+        try:
+            if str(Path(x).resolve()) == target:
+                continue
+        except Exception:
+            pass
+        if Path(x).is_dir():
+            out.append(x)
+    out = out[:limit]
+    s.set("recent_folders", out)
+    s.save()
+    return out
+
+
+def clear_recent_folders() -> None:
+    s = settings()
+    s.set("recent_folders", [])
+    s.save()
+
+
+def recent_folders() -> list[str]:
+    """返回仍然存在的近期目录（最近打开的在前）。"""
+    s = settings()
+    raw = s.get("recent_folders", [])
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if isinstance(x, str) and Path(x).is_dir()]
+
+
 def log_path() -> Path:
     return config_dir() / "lumen.log"
 
@@ -53,6 +94,10 @@ class Settings:
         self.max_full_pixels: int = 60_000_000   # 6000 万像素（约 240MB 级）
         # 单边上限：部分显卡的纹理/驱动在超过 16384 时会直接失败
         self.max_side_pixels: int = 16384
+
+        # ---- 近期打开的文件夹 ----
+        # 「打开文件夹」与工具栏下拉共用。存绝对路径字符串，新的在前。
+        self.recent_folders: list[str] = []
 
         # ---- 色彩管理 ----
         self.icc_enabled: bool = True

@@ -250,3 +250,42 @@ def test_drop_empty_ignored(app_and_win):
     ev = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, md,
                     Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     win.dropEvent(ev)          # 不应抛
+
+
+# ---- recent folders / multi-window ----
+
+
+
+def test_recent_folders_roundtrip(tmp_path, qapp):
+    from lumen import config
+    before = list(config.settings().get("recent_folders", []))
+    d1 = tmp_path / "r1"; d1.mkdir()
+    d2 = tmp_path / "r2"; d2.mkdir()
+    try:
+        config.clear_recent_folders()
+        config.add_recent_folder(str(d1))
+        config.add_recent_folder(str(d2))
+        config.add_recent_folder(str(d1))          # 置顶去重
+        got = config.recent_folders()
+        assert got[0] == str(d1.resolve())
+        assert str(d2.resolve()) in got
+        assert len(got) == 2
+        config.clear_recent_folders()
+        assert config.recent_folders() == []
+    finally:
+        config.settings().set("recent_folders", before)
+        config.settings().save()
+
+
+def test_open_in_new_window_keeps_primary_session(app_and_win, tmp_path):
+    w = app_and_win
+    d1 = tmp_path / "d1"; d1.mkdir(); (d1 / "a.png").write_bytes(b"x")
+    d2 = tmp_path / "d2"; d2.mkdir(); (d2 / "b.png").write_bytes(b"x")
+    w.open_path(d1)
+    w2 = w.open_in_new_window(d2)
+    try:
+        assert w.file_panel.folder() == d1
+        assert w2.file_panel.folder() == d2
+    finally:
+        w2._quitting = True
+        w2.close()
