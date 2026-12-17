@@ -16,6 +16,7 @@ from ..core.export import (FORMATS, FORMAT_LABELS, NAMING_LABELS,
                            ON_EXISTS_LABELS, WINDOW_LABELS, ExportItemResult,
                            ExportOptions, ExportReport, estimate_output_size,
                            export_files)
+from ..core.errors import friendly_error
 from ..core.registry import open_source
 
 
@@ -50,7 +51,7 @@ class _Worker(QObject):
         except Exception as exc:
             report = ExportReport()
             report.items.append(ExportItemResult(Path(""), None, False,
-                                                f"{type(exc).__name__}: {exc}", 0))
+                                                friendly_error(exc), 0))
         self.finished.emit(report)
 
 
@@ -64,6 +65,7 @@ class ExportDialog(QDialog):
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._report: ExportReport | None = None
+        self._close_when_done = False
 
         self._build()
         self._sync_depth_choices()
@@ -347,6 +349,12 @@ class ExportDialog(QDialog):
         if not str(out_dir):
             QMessageBox.warning(self, "缺少输出目录", "请先选择输出目录。")
             return
+        if out_dir.exists() and not out_dir.is_dir():
+            QMessageBox.warning(
+                self, "输出位置无效",
+                f"输出位置是一个文件，不是文件夹：\n{out_dir}\n\n"
+                "请改选一个目录。")
+            return
         opts = self._options()
         try:
             opts.validate()
@@ -383,13 +391,30 @@ class ExportDialog(QDialog):
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("中止")
 
-        self._thread = QThread(self)
-        self._worker = _Worker(self._files, out_dir, opts)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
-        self._thread.start()
+        self._close_when_done = False
+        try:
+            self._thread = QThread(self)
+            self._worker = _Worker(self._files, out_dir, opts)
+            self._worker.moveToThread(self._thread)
+            self._thread.started.connect(self._worker.run)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.finished.connect(self._on_finished)
+            self._thread.start()
+        except Exception as exc:                          # noqa: BLE001
+            # 线程起不来（系统资源耗尽等）：恢复界面并给可读提示，绝不崩。
+            self._thread = None
+            self._worker = None
+            self.bar.setVisible(False)
+            self.log.setVisible(False)
+            for w in (self.cb_fmt, self.cb_depth, self.cb_naming, self.cb_exists,
+                      self.cb_window, self.ed_out, self.ed_prefix, self.sp_max,
+                      self.sp_quality, self.sp_start, self.rb_orig, self.rb_max,
+                      self.chk_frames, self.chk_cutout, self.sp_cut_tol,
+                      self.sp_cut_feather, self.chk_cut_crop):
+                w.setEnabled(True)
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True)
+            self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("关闭")
+            QMessageBox.warning(self, "导出无法启动", friendly_error(exc))
 
     def _on_progress(self, done: int, total: int, text: str, ok: bool) -> None:
         self.bar.setMaximum(total)
@@ -422,18 +447,40 @@ class ExportDialog(QDialog):
         if report.cancelled:
             summary = "已中止。" + summary
         self.log.appendPlainText("\n" + summary)
+        self._thread = None
+        self._worker = None
+        if self._close_when_done:
+            self.accept()
 
     def _on_close(self) -> None:
         if self._worker and self._thread and self._thread.isRunning():
             self._worker.cancel()
+            # 不立即关闭：等后台线程退出后由 _on_finished 自动关窗，
+            # 否则窗口先被销毁、线程还在跑后台任务。
+            self._close_when_done = True
+            self.lbl_note.setText("正在中止导出…")
             return
         self.accept()
 
     def closeEvent(self, event) -> None:
-        if self._worker and self._thread and self._thread.isRunning():
+        t = self._thread
+        if self._worker and t and t.isRunning():
             self._worker.cancel()
-            self._thread.quit()
-            self._thread.wait(2000)
+        if t is not None:
+            try:
+                if t.isRunning():
+                    t.quit()
+                    if not t.wait(3000):
+                        # 线程还卡在解码里：不能直接销毁 QThread（"Destroyed while
+                        # thread is still running" 会直接崩）。等它自然结束再回收。
+                        self._close_when_done = True
+                        self.lbl_note.setText("正在中止导出，完成后窗口会自动关闭…")
+                        event.ignore()
+                        return
+            except RuntimeError:
+                pass
+            self._thread = None
+            self._worker = None
         super().closeEvent(event)
 
     def report(self) -> ExportReport | None:

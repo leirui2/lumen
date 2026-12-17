@@ -8,11 +8,13 @@ from __future__ import annotations
 """
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
-                               QMessageBox, QPushButton, QTextEdit,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QFormLayout, QHBoxLayout, QLabel, QMessageBox,
+                               QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
 from ..core import updater
+from ..core.raw import (RAW_DEMOSAIC_CHOICES, RAW_DEMOSAIC_LABELS,
+                        normalize_demosaic)
 
 # 提醒用户格式要求 —— 这是最容易踩的坑
 FORMAT_HINT = (
@@ -160,6 +162,68 @@ class MirrorListDialog(QDialog):
                                 + "\n".join(bad[:5]))
             return
         self.accept()
+
+
+class RawOptionsDialog(QDialog):
+    """相机 RAW 解码选项：demosaic 算法 + 半尺寸开关（P1-3）。"""
+
+    def __init__(self, demosaic: str = "AHD", half_size: bool = False,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("RAW 解码选项")
+        self.resize(460, 240)
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        hint = QLabel(
+            "相机 RAW（CR2 / CR3 / NEF / ARW / DNG …）需要 demosaic 才能显示。\n"
+            "算法越靠前画质越好但越慢；半尺寸解码像素数只有 1/4，"
+            "省约 4 倍内存与时间，适合大图快速浏览。")
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        root.addWidget(hint)
+
+        form = QFormLayout()
+        self.cb_algo = QComboBox()
+        cur = normalize_demosaic(demosaic)
+        for key in RAW_DEMOSAIC_CHOICES:
+            self.cb_algo.addItem(RAW_DEMOSAIC_LABELS.get(key, key), key)
+        idx = self.cb_algo.findData(cur)
+        if idx >= 0:
+            self.cb_algo.setCurrentIndex(idx)
+        form.addRow("demosaic 算法", self.cb_algo)
+
+        self.chk_half = QCheckBox("强制半尺寸解码（half_size）")
+        self.chk_half.setChecked(bool(half_size))
+        form.addRow("", self.chk_half)
+        root.addLayout(form)
+
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setObjectName("hint")
+        root.addWidget(self.lbl_summary)
+        self.cb_algo.currentIndexChanged.connect(self._refresh_summary)
+        self.chk_half.toggled.connect(self._refresh_summary)
+        self._refresh_summary()
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _refresh_summary(self) -> None:
+        algo, half = self.values()
+        self.lbl_summary.setText(
+            f"当前：{algo} · {'半尺寸' if half else '全尺寸'}"
+            + ("（下次打开 RAW 生效）" if not half else "（更快，细节减半）"))
+
+    def values(self) -> tuple[str, bool]:
+        return (normalize_demosaic(self.cb_algo.currentData()),
+                bool(self.chk_half.isChecked()))
+
+    def summary(self) -> str:
+        algo, half = self.values()
+        return f"{algo} · {'半尺寸' if half else '全尺寸'}"
 
 
 def QApplication_process_events() -> None:

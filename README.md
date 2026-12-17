@@ -277,7 +277,7 @@ $env:LUMEN_BUILD_MODE="onedir"
 python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
 ```
 
-实测体积（Windows）：便携单文件 **64.1 MB**，目录版 **153.6 MB**。
+实测体积（Windows）：v0.1.x 便携单文件 64.1 MB、目录版 153.6 MB；**v0.2.0** 内置 pylibjpeg 三包（本机另带可选 rawpy / pillow-heif）后目录版 199 MB、**安装包 52.5 MB**（lzma2/max，编译 60 秒）。CI 构建只装核心依赖（不含 rawpy / pillow-heif），产物更小。
 
 ---
 
@@ -545,8 +545,8 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 | 类别 | 格式 | 说明 |
 |---|---|---|
 | 位图 | JPEG PNG BMP GIF WebP TIFF ICO TGA PPM/PGM PSD SVG | HEIC / AVIF / JXL 需装可选依赖 |
-| DICOM | `.dcm` `.dicom` `.ima` 单帧 + 多帧增强型 | 未压缩语法走帧寻址；压缩语法需 pylibjpeg |
-| 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；像素解码需 `rawpy` |
+| DICOM | `.dcm` `.dicom` `.ima` 单帧 + 多帧增强型 | **内置** pylibjpeg 解码：未压缩 / JPEG Baseline & Lossless / JPEG-LS / JPEG2000 / RLE，压缩多帧按帧解码 |
+| 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；像素解码需 `rawpy`（支持选择 demosaic 算法与半尺寸） |
 | 无头 RAW | `.raw` `.bin16` `.gray16` | 靠同名 sidecar JSON 描述 |
 
 ### DICOM 窗宽窗位的自动校正
@@ -601,10 +601,69 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 | **重置窗宽窗位**（DICOM） | `Ctrl+R` |
 | **调窗：右键拖拽** | 水平=窗宽，垂直=窗位 |
 | **自动抠图** | `Ctrl+K` |
+| **多帧播放 / 暂停** | `空格` |
+| **长度测量 / 角度测量 / 矩形 ROI** | `M` / `Shift+M` / `Ctrl+M` |
+| **清除测量** | `Ctrl+Shift+M` |
 | 检查更新 | `Ctrl+U` |
 | 真正退出 | `Ctrl+Q` |
 
-滚轮缩放锚定鼠标位置；双击在「适应」和「1:1」之间切换；文件/文件夹可以直接拖进窗口（**支持多选，同目录整批进列表**）。
+滚轮缩放锚定鼠标位置；双击在「适应」和「1:1」之间切换；文件/文件夹可以直接拖进窗口（**支持多选，同目录整批进列表**）。测量模式下左键用于画标注，按住**中键**可随时平移画面。
+
+### 多帧序列播放与预读（P0-2）
+
+多帧 DICOM（CINE CT/MR、动态 DR）和动态 GIF/TIFF 都支持播放：
+
+- **空格**或在「序列」菜单点「播放序列」开始/暂停；到末帧循环回第 0 帧（cine loop）。
+- 状态栏出现播放按钮与**帧率数字框（1–60 fps）**，调完立即生效并记住设置（`playback_fps`）。
+- 后台线程预读**当前帧 ±32 帧**，上限 192MB；切帧优先命中缓存，播放时内存不随总帧数增长。
+- 调窗拖拽期间暂停预读并在拖完后按新窗重建；换文件/换视口宽度缓存自动作废。
+
+### 测量工具（P1-1）
+
+「工具」菜单：长度、角度、矩形 ROI（快捷键见上表），叠加层固定像素绘制，不随缩放变粗：
+
+- **长度**：按住左键拖动，输出像素长度；有 `PixelSpacing` 时同时给出 mm。
+- **角度**：依次点 3 个点（第 2 个是顶点），显示度数与小圆弧。
+- **矩形 ROI**：拖出区域，统计面积（px² / mm²）、均值、标准差；均值/标准差按 DICOM `RescaleSlope/Intercept` 换算到物理值（如 CT 的 HU）空间。
+- 有 `PixelSpacing`（或 `ImagerPixelSpacing` / `NominalScannedPixelSpacing`）才能换算物理单位；x 用列间距、y 用行间距。
+- 超大图（超过 `max_full_pixels`）ROI 统计自动改用 1024px 宽降采样原始值并折算面积，不做全量读取。
+- `Esc` 优先取消草稿/退出测量模式，**不会误关窗口**；「清除测量」一次清空当前图标注。
+
+### 伪彩与 DICOM VOI LUT（P1-2）
+
+「视图 → 伪彩」子菜单：**灰度 / 灰度反相 / 热力 / 彩虹**，也可选文件自带的 `VOILUTSequence`（显示为「VOI LUT：名称」）：
+
+- 伪彩是 256 项 × 3 通道 uint8 查表，在窗口映射之后一次 `lut[gray]` gather 完成；只对灰度结果生效，彩色图忽略。
+- VOI LUT 按 DICOM 语义**先 RescaleSlope/Intercept 再查表**；16bit 输出的 VOI LUT 自动压到 8bit 显示；坏条目跳过不挡看图。
+- 伪彩只影响显示，**不写入导出文件**；选择会记在 `settings.json` 的 `colormap`。
+
+### 直方图面板（P1-4）
+
+右侧「信息」栏顶部是**可折叠直方图**（点标题「▾ 直方图」收起/展开）：
+
+- 数据来自当前显示数组的 256 级灰度分布；RGB 取整数亮度 `(77R+150G+29B)>>8`。
+- 纵轴 `log1p` 缩放，避免工业 DR 的大面积暗背景把峰值拉成一堵墙；大图抽样到 ≤100 万像素，调窗拖拽时**实时刷新**。
+- 当前文件出错/清空时直方图同步清空。
+
+### RAW 解码选项（P1-3）
+
+「工具 → RAW 解码选项…」或在 `%APPDATA%\Lumen\settings.json` 里改：
+
+| 设置项 | 取值 | 说明 |
+|---|---|---|
+| `raw_demosaic` | `AHD`（默认）/ `DCB` / `VNG` / `PPG` / `LINEAR` | 非法值回退 AHD；`rawpy` 不存在该枚举时同样回退 |
+| `raw_half_size` | `false`（默认）/ `true` | 强制 `half_size`：像素数 1/4，省约 4 倍内存/时间 |
+
+目标显示宽度 ≤ 原宽一半时仍会自动启用 `half_size`；改完选项后当前 RAW 立即按新参数重解。
+
+### 异常兜底（P0-3）
+
+磁盘满、文件被占用、无权限、只读、断网、超时、返回内容不是 JSON 等失败统一由 `core/errors.friendly_error()` 翻译成人话（保留原始错误），覆盖：
+
+- **解码/加载**：`_load_file` / `_reload` 任何异常只显示错误页，不炸窗口；压缩 DICOM 缺解码器给“装什么/怎么装”的提示。
+- **批量导出**：输出目录是文件/建不出来在启动前就报可读错误；逐文件失败记录原因并删除半截输出；进度回调异常不影响导出；关闭对话框时若线程仍在跑则等待并自动关窗，避免销毁运行中的 QThread。
+- **缓存**：SQLite 目录不可写或 `index.db` 损坏时退化为“无缓存”，看图主流程照常工作。
+- **自动更新**：下载目录不可建、磁盘满、落盘被占用、网络中断/超时、HTML 拦截页、校验文件读不到都给可读提示；本机写入类失败立即终止，不白白重试各镜像；`.part` 清理失败不会盖住原始错误。
 
 ### 右键拖拽调窗（DICOM）
 
@@ -701,13 +760,14 @@ python run.py                  # 或 python -m lumen
 python run.py samples\dcm\ct_series_60.dcm
 ```
 
+DICOM 压缩解码器（`pylibjpeg` / `pylibjpeg-libjpeg` / `pylibjpeg-openjpeg`）已是**核心依赖**，安装即内置，打包版随 exe 分发，用户无需 pip。
+
 可选依赖（按需装，装了自动生效，不用改代码）：
 
 ```powershell
 python -m pip install rawpy                      # 相机 RAW 像素解码
 python -m pip install pillow-heif                # HEIC/HEIF
 python -m pip install pillow-avif-plugin         # AVIF
-python -m pip install pylibjpeg pylibjpeg-openjpeg pylibjpeg-libjpeg   # 压缩 DICOM
 ```
 
 ---
@@ -723,21 +783,27 @@ E:\JAVA\workspace\Lumen\
 │  ├─ config.py          # %APPDATA%\Lumen、%LOCALAPPDATA%\Lumen\cache、Settings
 │  ├─ resources\         # 图标 lumen.png / .ico / .icns（tools/make_icon.py 生成）
 │  ├─ core\              # ← 解码与像素层，禁止 import 任何 UI 模块
-│  │  ├─ source.py       # ImageSource 抽象（read/render/thumbnail）+ ImageMeta
+│  │  ├─ source.py       # ImageSource 抽象（read/render/thumbnail）+ ImageMeta + 间距/值域钩子
 │  │  ├─ registry.py     # 扩展名 + 内容嗅探 → 解码器派发
 │  │  ├─ convert.py      # 归一化 / 百分位窗 / 窗宽窗位 / LUT / 降采样 / to_qimage
 │  │  ├─ raster.py       # 位图（Pillow + 可选 heif/avif + SVG）
-│  │  ├─ dicom.py        # DICOM：帧寻址 + WW/WC + MONOCHROME1 + 窗有效性校验
-│  │  ├─ raw.py          # 相机 RAW：TIFF IFD 解析 + rawpy
+│  │  ├─ dicom.py        # DICOM：帧寻址 + 压缩帧按帧解码 + WW/WC + MONOCHROME1 + VOI LUT
+│  │  ├─ raw.py          # 相机 RAW：TIFF IFD 解析 + rawpy（demosaic/half_size 选项）
 │  │  ├─ bareraw.py      # 无头 RAW：sidecar 驱动
+│  │  ├─ colormap.py     # 伪彩色表 + DICOM VOILUTSequence 解析/应用
+│  │  ├─ measure.py      # 长度/角度/矩形 ROI 统计（PixelSpacing/rescale 换算）
+│  │  ├─ histogram.py    # 256 级灰度直方图计数（抽样 ≤100 万像素）
+│  │  ├─ frames.py       # 多帧播放状态机 + ±32 帧有界缓存 + 预读顺序
 │  │  ├─ export.py       # 批量导出引擎（位深/命名/并发，纯逻辑不依赖 Qt）
-│  │  └─ errors.py       # DecoderUnavailable / UnsupportedFormat
+│  │  └─ errors.py       # DecoderUnavailable / UnsupportedFormat / friendly_error
 │  └─ ui\                # ← 只管展示，不碰解码细节
-│     ├─ main_window.py  # 三栏布局、动作、文件流转、错误兜底页
-│     ├─ image_view.py   # QGraphicsView：缩放/平移/旋转/棋盘格
+│     ├─ main_window.py  # 三栏布局、动作、文件流转、错误兜底、播放/测量/伪彩联动
+│     ├─ image_view.py   # QGraphicsView：缩放/平移/旋转/棋盘格/测量叠加层
 │     ├─ file_panel.py   # 文件列表 + 惰性缩略图（每 tick 8ms 预算）
-│     ├─ info_panel.py   # 文件/图像/元数据三组
+│     ├─ info_panel.py   # 文件/图像/元数据三组 + 可折叠直方图
+│     ├─ histogram.py    # 直方图绘制控件
 │     ├─ export_dialog.py# 批量导出对话框（后台线程 + 进度 + 可中止）
+│     ├─ settings_dialog.py # 镜像列表编辑器 + RAW 解码选项
 │     └─ theme.py        # 深色 QSS
 ├─ packaging\
 │  └─ windows\
@@ -765,18 +831,25 @@ E:\JAVA\workspace\Lumen\
 ## 自测
 
 ```powershell
-python tools\make_samples.py            # 生成 13 个样本（含 2 个故意损坏的）
+python tools\make_samples.py            # 生成 15 个图像样本（含 2 个 J2K 压缩 DICOM、1 张 27Mpx 大图、2 个故意损坏的）
 python tools\syntax_check.py            # 语法闸门（用 compile()，见下）
-python -m pytest tests\ -q              # 56 passed
-python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shots\
+python -m pytest tests\ -q              # 387 passed
+python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shots\（13/15 OK，2 个损坏属预期）
+python tools\mem_guard_probe.py jpeg_27mpx
+python tools\mem_guard_probe.py jpeg_27mpx_gui
 ```
 
-三个测试文件分工：
+测试文件按主题分工：
 
 | 文件 | 覆盖 |
 |---|---|
 | `test_core.py` | 解码层：位深保真、帧寻址、窗宽窗位、坏文件兜底 |
 | `test_export.py` | 导出：位深拒绝、无损校验、命名策略、并发与取消 |
+| `test_dicom_compressed.py` | P0-1：J2K 压缩单帧/多帧无损、按帧解码参数、缺解码器提示 |
+| `test_frames.py` / `test_playback_measure_ui.py` | P0-2：播放状态机、±32 帧有界缓存、预读、暂停/调速/调窗作废；P1-1/P1-2 的 UI 联动 |
+| `test_error_paths.py` | P0-3：磁盘满/占用/权限/断网/坏缓存的翻译与兜底 |
+| `test_memory_guard.py` | P0-4：子进程私有提交护栏（含 27Mpx 渲染与主窗口载入） |
+| `test_measure.py` / `test_colormap.py` / `test_histogram.py` / `test_raw_options.py` | P1-1 ~ P1-4 的纯逻辑与控件测试 |
 | `test_syntax_gate.py` | 语法闸门本身（防止有人改回 `py_compile`） |
 
 > **语法闸门为什么必须用 `compile()`**：实测同一份「`import` 之后写
@@ -800,6 +873,11 @@ python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shot
 - **单帧 DICOM 也走 seek 快路径。** 20 张 3072² 的目录，每张全量 `dcmread` 19ms、seek 8ms，缩略图批量生成时差距被放大。
 - **小图在适应模式下不放大**，保持 1:1 居中，避免 100×100 图标被拉成满屏马赛克。
 - **叠加提示层（欢迎页/错误页）必须 `setCurrentWidget` 切到前台。** `QStackedLayout(StackAll)` 里只 `show()` 不够——`ImageView.drawBackground()` 会画满不透明底色，把提示文字盖掉。
+- **测量叠加层顶点存源图像素坐标，不存视口/场景坐标。** 窗口缩放、换解码宽度、旋转 90° 后依然贴合；标签/把手/圆弧在视口坐标按固定像素画（cosmetic），否则放大会变成粗线糊脸。
+- **播放预读是有界的。** ±32 帧窗口 + 192MB 字节上限，窗口外的迟到结果直接丢弃；预读用**独立的 ImageSource 实例**跑在单线程池里，不碰 GUI 线程的 `_cache`。
+- **伪彩/VOI LUT 只影响显示。** 导出始终按原始灰度/窗语义写文件；直方图统计当前显示数组（≤100 万像素抽样，纵轴 `log1p`）。
+- **ROI 统计读取全分辨率原图有上限。** 超过 `max_full_pixels` 时改读 1024px 宽降采样原始值并按 `source_scale` 折算面积，绝不为了一个 ROI 把 1 亿像素全量读进内存。
+- **压缩 DICOM 多帧必须按帧解码。** 走 `pydicom.pixels.pixel_array(path, index=i)`；`ds.pixel_array` 会把整序列一次解出（60 帧 ×512² ×16bit ≈ +100MB）。
 
 ## 真实场景实测（20 张 3072×3072 DR，共 360MB）
 
@@ -820,11 +898,11 @@ python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shot
 
 路线图与优先级统一维护在 **[doc/development-plan.md](doc/development-plan.md)**（那边有状态、验收标准和排期，避免这里和实际脱节）。
 
-当前排在最前面的四项：
+**P0 与 P1 已在 2026-12-16 全部完成**（压缩 DICOM 内置解码、多帧播放与预读、异常兜底、27Mpx 内存护栏、测量工具、VOI LUT/伪彩、RAW 解码选项、直方图面板）。下一阶段（P2）优先级：
 
-- **P0**：DICOM 压缩语法内置解码（装 exe 的用户没有 pip，J2K 图现在打不开）
-- **P0**：多帧序列播放与预读
-- **P1**：测量工具（长度/角度/ROI 统计，按 PixelSpacing 换算物理单位）
-- **P1**：VOI LUT / 伪彩
+- **P2-1**：mipmap 金字塔（大图连续缩放避免反复重解）
+- **P2-2**：十万张目录（虚拟列表 + 后台索引）
+- **P2-3**：文件关联增强
+- **P2-4**：完整设置界面（棋盘格、托盘、缓存上限等全部可改）
 
-改代码前请先读 **[doc/notes.md](doc/notes.md)**——每个坑都对应一次真实故障。
+改代码前请先读 **[doc/notes.md](doc/notes.md)**——每个坑都对应一次真实故障；本轮新增的坑见第 10 章。

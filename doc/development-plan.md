@@ -1,6 +1,7 @@
 # Lumen 开发计划
 
-> 更新：2026-12-08 · 当前版本 **v0.1.0.20** · 测试 **174 通过** · 代码约 5000 行 Python
+> 更新：2026-12-17 · 当前版本 **v0.2.0**（下一 CI 构建 0.2.0.N）· 测试 **387 通过** · 代码约 11,550 行 Python
+> **P0 / P1 已于 2026-12-16 全部完成**（详见 §4.1），下一阶段从 P2 开始。
 
 ---
 
@@ -75,8 +76,8 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 | **M0 论证** | 语言选型、内存模型、架构定案 | ✅ 完成 | 三张基准表（运行时/解码策略/DICOM 多帧）落文档 |
 | **M1 骨架** | 窗口、三栏布局、缩放平移旋转、格式注册、错误兜底 | ✅ 完成 | 双击打开任意支持格式不崩；坏文件显示错误页而非堆栈 |
 | **M2 性能与缓存** | 视口驱动解码、LUT 查窗、SQLite 缓存、大图保护 | ✅ 完成 | 20 张 3072² 目录二次打开 ≤ 100ms（实测 96ms） |
-| **M3 DICOM 增强** | 多帧播放、VOI LUT、伪彩、测量 | 🟡 部分 | 已做：多帧、窗宽窗位（自动校正 + 右键拖拽）；待做：播放、VOI LUT、伪彩、测量 |
-| **M4 RAW 增强** | demosaic 选项、白平衡/曝光、导出 | 🟡 部分 | 已做：相机 RAW 头解析、rawpy 解码、缩略图；待做：demosaic 选项、白平衡、曝光 |
+| **M3 DICOM 增强** | 多帧播放、VOI LUT、伪彩、测量 | ✅ 完成 | 播放（空格/fps/±32 帧预读）、文件 VOI LUT、4 套内置伪彩、长度/角度/矩形 ROI 全部落地 |
+| **M4 RAW 增强** | demosaic 选项、白平衡/曝光、导出 | ✅ 完成（白平衡固定相机 WB） | demosaic 算法（AHD/DCB/VNG/PPG/LINEAR）与 half_size 开关可在「工具 → RAW 解码选项」配置 |
 | **M5 发布工程** | 打包、安装包、CI/CD、自动更新、单实例 | ✅ 完成 | 三平台 8 产物；推送即发布；应用内可更新 |
 
 ### 版本演进（已发布）
@@ -90,6 +91,7 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 | v0.1.0.17–.18 | 版本号 | 构建注入版本、`--version` 自检；修"装完新版仍显示 v0.1.0 且无限提示" |
 | v0.1.0.19 | 六项优化 | 大图保护、SQLite 缓存（10.5×）、ICC、右键调窗、多文件拖拽、FilePanel 接口 |
 | **v0.1.0.20** | 单实例 | QLocalServer 守卫；再点图标唤醒已有窗口，不再开第二个进程 |
+| **v0.2.0** | P0 + P1 交付 | 压缩 DICOM 内置解码、多帧播放预读、异常兜底、27Mpx 内存护栏、测量工具、VOI LUT/伪彩、RAW 解码选项、直方图面板 |
 
 ---
 
@@ -97,25 +99,22 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 
 按"用户可感知的损失"排序，不按技术兴趣排序。
 
-### P0 — 正确性与稳定性（下一个迭代）
+### 4.1 P0 / P1 本轮交付（2026-12-16，全部完成）
 
-| # | 事项 | 为什么现在做 | 验收标准 |
-|---|---|---|---|
-| P0-1 | **DICOM 压缩语法内置解码** | 现在遇到 JPEG2000/JPEG-LS 只提示 `pip install pylibjpeg`。用户装的是 exe，**没有 pip**，等于打不开 | 安装包里内置 pylibjpeg 系列；打开 J2K 压缩的 CT 目录不报缺依赖 |
-| P0-2 | **多帧序列的播放与预读** | 60 帧以上现在只能按 `[` `]` 逐帧翻，看不到动态过程 | 空格播放/暂停，可调 fps；播放时内存不随帧数增长（±32 帧窗口） |
-| P0-3 | **异常兜底全覆盖** | 目前 `_load_file` 兜住了，但导出线程、缓存写入、更新下载的异常路径还没有统一兜底 | 断网/磁盘满/文件被占用三种情况下程序不崩、给出可读提示 |
-| P0-4 | **内存回归测试** | 内存是本项目第一约束，但现在靠手工探针（`tools/mem_probe.py`），没有 CI 卡口 | 加一条基准用例：载入 27Mpx 图，私有提交增量超过阈值即失败 |
+| # | 事项 | 状态 | 实现要点 | 验收测试 |
+|---|---|---|---|---|
+| P0-1 | DICOM 压缩语法内置解码 | ✅ | pylibjpeg 三个包升为核心依赖；`DicomSource` 压缩帧走 `pydicom.pixels.pixel_array(path, index=i)` 按帧解码；缺解码器给可读安装提示；`lumen.spec` 用 `collect_all` 收 `pylibjpeg` / `libjpeg` / `openjpeg`（含二进制） | `test_dicom_compressed.py`（5 项）、J2K 压缩样本 `ct_j2k_single_512.dcm` / `ct_j2k_series_8.dcm`、gui_probe 均 OK |
+| P0-2 | 多帧序列播放与预读 | ✅ | `core/frames.py`：`PlaybackState` + `FrameWindow`（±32 帧 / 192MB 有界）+ `prefetch_order`；后台单线程预读（独立 ImageSource，不碰 GUI 线程缓存）；空格播放、状态栏 fps 1–60 持久化；调窗/换文件/换宽度作废 | `test_frames.py`（10 项）、`test_playback_measure_ui.py` 播放/预读有界 4 项 |
+| P0-3 | 异常兜底全覆盖 | ✅ | `friendly_error()` 统一翻译磁盘满/占用/权限/只读/断网/超时；覆盖解码、导出线程、缓存写入、更新下载与安装拉起；本机写入失败不重试镜像；`.part` 安全清理；导出对话框线程关闭保护 | `test_error_paths.py`（20 项） |
+| P0-4 | 内存回归测试 | ✅ | 27Mpx（6000×4500）样本分带生成；`mem_guard_probe` 新增 `jpeg_27mpx` 与 `jpeg_27mpx_gui` 场景；阈值 30MB（实测 7.0–8.0 / 6.7–7.1MB，全量解码约 110MB） | `test_memory_guard.py`（4 项，含 27Mpx 渲染与主窗口载入） |
+| P1-1 | 测量工具 | ✅ | `core/measure.py` 长度/角度/矩形 ROI（均值/标准差/面积，PixelSpacing 换算 mm/mm²，rescale 到物理值）；`ImageView` 源坐标叠加层（旋转/缩放贴合）；M / Shift+M / Ctrl+M / Ctrl+Shift+M；Esc 优先取消/退出测量不关窗 | `test_measure.py`（12 项）、`test_playback_measure_ui.py` 3 项 |
+| P1-2 | VOI LUT / 伪彩 | ✅ | `core/colormap.py` 4 套内置 LUT（灰度反相/热力/彩虹 + 灰度）；`parse_voi_luts` / `apply_voi_lut` 支持 `VOILUTSequence` 与 8/16bit 输出；DICOM 按“先 rescale 再查表”；「视图 → 伪彩」菜单随文件重建 | `test_colormap.py`（7 项）、UI 联动 2 项 |
+| P1-3 | RAW demosaic 选项 | ✅ | `raw_demosaic`（AHD/DCB/VNG/PPG/LINEAR，非法回退 AHD）与 `raw_half_size` 写入设置；`raw.py` 透传 `demosaic_algorithm` / `half_size`；「工具 → RAW 解码选项…」对话框 | `test_raw_options.py`（4 项） |
+| P1-4 | 直方图面板 | ✅ | `core/histogram.py` 256 级计数（RGB 整数亮度，≤100 万像素抽样）；`ui/histogram.py` 绘制（纵轴 log1p）；`InfoPanel` 顶部可折叠，载入/调窗实时刷新 | `test_histogram.py`（6 项，含调窗分布变化） |
 
-### P1 — 专业能力
+**本轮验证**：`syntax_check` 47 文件通过；`pytest tests/ -q` **387 passed**；`gui_probe --all` 13/15 OK（2 个损坏样本属预期）；27Mpx 内存探针见上。
 
-| # | 事项 | 说明 |
-|---|---|---|
-| P1-1 | 测量工具 | 长度/角度/矩形 ROI + 统计（均值/标准差/面积），DICOM 需按 PixelSpacing 换算物理单位 |
-| P1-2 | VOI LUT / 伪彩 | 读 DICOM 的 VOILUTSequence；内置几个常用 colormap（灰度反相、热力、彩虹） |
-| P1-3 | RAW demosaic 选项 | 现在固定 `rawpy.postprocess(use_camera_wb=True)`，应暴露算法（AHD/DCB/VNG）与半尺寸开关 |
-| P1-4 | 直方图面板 | 右侧信息栏加一个可折叠直方图，调窗时实时更新（对工业 DR 判曝光非常有用） |
-
-### P2 — 体验与规模化
+### P2 — 体验与规模化（下一阶段）
 
 | # | 事项 | 说明 |
 |---|---|---|
@@ -180,9 +179,9 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 
 ### 发版检查清单
 
-1. `python tools/syntax_check.py` — 34 个文件语法闸门
-2. `python -m pytest tests\ -q` — 174 用例
-3. `python tools/gui_probe.py --all` — 12 个样本截图目检，确认 10 OK + 2 预期 ERR
+1. `python tools/syntax_check.py` — 47 个文件语法闸门
+2. `python -m pytest tests\ -q` — 387 用例
+3. `python tools/gui_probe.py --all` — 15 个样本截图目检，确认 13 OK + 2 预期 ERR（含 2 个 J2K 压缩 DICOM 与 1 张 27Mpx 大图）
 4. 本地 `python -m PyInstaller lumen.spec` 打一次包，跑 `Lumen.exe --version` 核对版本
 5. `git tag v0.1.0.N && git push origin main --tags`（本机只能 SSH）
 6. 等 release 出来，**下载安装包实装一次**，确认版本号、托盘、单实例三项

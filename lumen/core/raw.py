@@ -98,6 +98,22 @@ _RAW_NAMES = {
     ".kdc": "Kodak KDC", ".dcr": "Kodak DCR", ".mrw": "Minolta MRW",
 }
 
+# demosaic 算法选项（P1-3）。UI 用 *_LABELS 显示，配置文件里存 key。
+RAW_DEMOSAIC_CHOICES = ("AHD", "DCB", "VNG", "PPG", "LINEAR")
+RAW_DEMOSAIC_LABELS = {
+    "AHD": "AHD（默认，细节与速度均衡）",
+    "DCB": "DCB（边缘细节更多，稍慢）",
+    "VNG": "VNG（高频伪色较少）",
+    "PPG": "PPG（速度较快）",
+    "LINEAR": "LINEAR（最快，画质最低）",
+}
+
+
+def normalize_demosaic(name: str | None) -> str:
+    """把设置里的算法名规整成合法 key；非法/空回退 AHD。"""
+    s = str(name or "").strip().upper()
+    return s if s in RAW_DEMOSAIC_CHOICES else "AHD"
+
 
 class CameraRawSource(ImageSource):
     def __init__(self, path: str | Path) -> None:
@@ -161,16 +177,26 @@ class CameraRawSource(ImageSource):
             )
         import rawpy
 
+        # P1-3：demosaic 算法与半尺寸开关从设置读；非法算法名回退 AHD。
+        try:
+            from ..config import settings
+            s = settings()
+            algo_name = normalize_demosaic(s.get("raw_demosaic", "AHD"))
+            force_half = bool(s.get("raw_half_size", False))
+        except Exception:
+            algo_name, force_half = "AHD", False
+        algo_enum = getattr(rawpy, "DemosaicAlgorithm", None)
+        algo = getattr(algo_enum, algo_name, None) if algo_enum else None
+
         with rawpy.imread(str(self.path)) as raw:
-            half = False
+            half = force_half
             if target_w and self.meta.width and target_w * 2 <= self.meta.width:
-                half = True  # half_size 直接把 demosaic 输出减半，省 4 倍内存
-            rgb = raw.postprocess(
-                use_camera_wb=True,
-                half_size=half,
-                no_auto_bright=False,
-                output_bps=8,
-            )
+                half = True  # 半尺寸直接把 demosaic 输出减半，省 4 倍内存
+            kwargs = dict(use_camera_wb=True, half_size=half,
+                          no_auto_bright=False, output_bps=8)
+            if algo is not None:
+                kwargs["demosaic_algorithm"] = algo
+            rgb = raw.postprocess(**kwargs)
         if target_w:
             from .convert import downsample
             rgb = downsample(rgb, target_w)

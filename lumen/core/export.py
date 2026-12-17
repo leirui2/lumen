@@ -22,7 +22,7 @@ from typing import Callable, Iterable
 import numpy as np
 
 from .convert import downsample, window_int
-from .errors import LumenError
+from .errors import LumenError, friendly_error
 from .registry import open_source
 from .source import ImageSource
 
@@ -289,8 +289,14 @@ def _save(path: Path, arr: np.ndarray, opts: ExportOptions) -> int:
         elif im.mode in ("RGBA", "LA", "P"):
             im = im.convert("RGB")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    im.save(str(path), format=fmt, **kwargs)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        im.save(str(path), format=fmt, **kwargs)
+    finally:
+        try:
+            im.close()
+        except Exception:
+            pass
     try:
         return path.stat().st_size
     except OSError:
@@ -299,6 +305,15 @@ def _save(path: Path, arr: np.ndarray, opts: ExportOptions) -> int:
 
 # ---------------------------------------------------------------- 主流程 ----
 _EXT_ALIAS = {"jpeg": "jpg", "tiff": "tif"}
+
+
+def _safe_progress(cb: Callable[[int, int, ExportItemResult], None],
+                   done: int, total: int, item: ExportItemResult) -> None:
+    """进度回调失败（例如窗口已关、对象已销毁）不能打断导出或炸线程。"""
+    try:
+        cb(done, total, item)
+    except Exception:
+        pass
 
 
 def _plan_output(
@@ -338,10 +353,12 @@ def _export_one(
     results: list[ExportItemResult] = []
     try:
         src = open_source(src_path)
-    except Exception as exc:
+    except LumenError as exc:
         # 打开就失败（坏文件、缺 sidecar、缺解码器）也要变成一条失败记录，
         # 不能让整个批次中断。
-        return [ExportItemResult(src_path, None, False, f"{type(exc).__name__}: {exc}", 0)]
+        return [ExportItemResult(src_path, None, False, str(exc), 0)]
+    except Exception as exc:
+        return [ExportItemResult(src_path, None, False, friendly_error(exc), 0)]
 
     try:
         meta = src.meta
@@ -364,6 +381,7 @@ def _export_one(
                 if opts.on_exists == "rename":
                     out = unique_path(out)
 
+            existed = out.exists()
             try:
                 max_side = opts.max_size if opts.max_size > 0 else 0
                 arr = _source_to_array(src, fi, opts, max_side)
@@ -372,14 +390,27 @@ def _export_one(
             except LumenError as exc:
                 results.append(ExportItemResult(src_path, out, False, str(exc), 0))
             except Exception as exc:
+                # 磁盘满 / 文件被占用 / 无权限：翻成人话，不把栈丢进日志。
+                # 写到一半失败会留下半截文件（或零字节），删掉它免得用户误用。
+                if not existed:
+                    _cleanup_partial(out)
                 results.append(ExportItemResult(src_path, out, False,
-                                                f"{type(exc).__name__}: {exc}", 0))
+                                                friendly_error(exc), 0))
     finally:
         try:
             src.close()
         except Exception:
             pass
     return results
+
+
+def _cleanup_partial(path: Path) -> None:
+    """删除写失败留下的半截文件；删除本身失败也不许再抛。"""
+    try:
+        if path.is_file():
+            path.unlink()
+    except Exception:
+        pass
 
 
 def export_files(
@@ -394,7 +425,17 @@ def export_files(
     opts.validate()
     files = [Path(p) for p in paths]
     out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
+    # 输出目录建不出来（磁盘满 / 无权限 / 同名是文件 / 路径非法）时
+    # 在这里就抛出可读的 LumenError，而不是让一堆线程各自失败。
+    try:
+        if out_root.exists() and not out_root.is_dir():
+            raise LumenError(f"输出位置是一个文件，不是目录：{out_root}")
+        out_root.mkdir(parents=True, exist_ok=True)
+    except LumenError:
+        raise
+    except Exception as exc:
+        raise LumenError(
+            f"无法创建输出目录：{out_root}\n{friendly_error(exc)}") from exc
 
     # 单文件时 root 取父目录，保证 _plan_output 的相对路径是 "."
     roots = {f.parent for f in files}
@@ -412,8 +453,9 @@ def export_files(
             res = _export_one(f, root, out_root, opts, idx, is_cancelled)
             report.items.extend(res)
             if progress:
-                progress(idx + 1, total, res[-1] if res else
-                         ExportItemResult(f, None, False, "无输出"))
+                _safe_progress(progress, idx + 1, total,
+                               res[-1] if res else
+                               ExportItemResult(f, None, False, "无输出"))
         return report
 
     done = 0
@@ -431,12 +473,12 @@ def export_files(
             try:
                 res = fut.result()
             except Exception as exc:
-                res = [ExportItemResult(src, None, False, f"{type(exc).__name__}: {exc}", 0)]
+                res = [ExportItemResult(src, None, False, friendly_error(exc), 0)]
             report.items.extend(res)
             done += 1
             if progress:
-                progress(done, total, res[-1] if res else
-                         ExportItemResult(src, None, False, "无输出"))
+                _safe_progress(progress, done, total, res[-1] if res else
+                               ExportItemResult(src, None, False, "无输出"))
 
     report.items.sort(key=lambda r: str(r.src))
     return report

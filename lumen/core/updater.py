@@ -32,7 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .errors import LumenError
+from .errors import (LumenError, friendly_error, is_disk_full,
+                     is_file_in_use, is_permission)
 
 REPO = "leirui2/lumen"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -44,6 +45,10 @@ TIMEOUT = 20
 
 class UpdateError(LumenError):
     """检查/下载/安装过程中的可预期失败。message 直接展示给用户。"""
+
+
+class _FatalUpdateError(UpdateError):
+    """本机写入类失败（磁盘满/无权限/被占用）：重试其他下载源没有意义。"""
 
 
 # ---------------------------------------------------------------- 版本号 ----
@@ -282,7 +287,7 @@ def _get(url: str, *, raw: bool = False, timeout: int = TIMEOUT):
     })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read() if raw else json.load(r)
+            data = r.read() if raw else r.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise UpdateError(
@@ -300,6 +305,19 @@ def _get(url: str, *, raw: bool = False, timeout: int = TIMEOUT):
         ) from exc
     except TimeoutError as exc:
         raise UpdateError("请求超时，请稍后重试。") from exc
+    except Exception as exc:                                  # noqa: BLE001
+        raise UpdateError(friendly_error(exc)) from exc
+
+    if raw:
+        return data
+    # 公共 Wi-Fi 登录页 / 代理拦截会返回 HTML 而不是 JSON：
+    # 直接 json.loads 会抛 JSONDecodeError 栈到调用方，这里翻成可读提示。
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise UpdateError(
+            "GitHub 返回的内容无法解析（可能被网络拦截或需要网页登录）。\n"
+            "请检查网络/代理设置后再试。") from exc
 
 
 def _to_release(data: dict) -> ReleaseInfo:
@@ -345,7 +363,8 @@ def fetch_latest(current: str, *, include_prerelease: bool = True) -> ReleaseInf
                     "等第一次 Release 生成后再来检查。"
                 )
             releases = [_to_release(d) for d in items
-                        if not d.get("draft") and d.get("tag_name")]
+                        if isinstance(d, dict) and not d.get("draft")
+                        and d.get("tag_name")]
             releases = [r for r in releases if parse_version(r.version)]
             if not releases:
                 raise UpdateError(
@@ -362,6 +381,8 @@ def fetch_latest(current: str, *, include_prerelease: bool = True) -> ReleaseInf
         data = _get(API_LATEST)
     except UpdateError:
         # 只有预发布时这里必然 404；此时明确告诉调用方"没有正式版"
+        return None
+    if not isinstance(data, dict):
         return None
     rel = _to_release(data)
     return rel if is_newer(rel.version, current) else None
@@ -381,6 +402,14 @@ def parse_checksums(text: str) -> dict[str, str]:
     return out
 
 
+def _safe_unlink(path: Path) -> None:
+    """删临时文件；文件被占用/权限不足时删除本身也会抛，绝不能盖住原始失败。"""
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def download_asset(
     asset: ReleaseAsset,
     dest_dir: Path,
@@ -393,7 +422,11 @@ def download_asset(
     **走镜像加速**：先试 gh-proxy 等镜像前缀，失败自动回退直连。
     镜像只是"更快的路"，不是"唯一的路"——镜像全挂时必须还能直连。
     """
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:                                  # noqa: BLE001
+        raise UpdateError(
+            f"无法创建下载目录：{dest_dir}\n{friendly_error(exc)}") from exc
     dest = dest_dir / asset.name
     part = dest.with_suffix(dest.suffix + ".part")
 
@@ -409,67 +442,116 @@ def download_asset(
         # 取消是用户意图：发起请求**之前**就要查，
         # 否则会白白请求一个源才发现用户已经取消。
         if is_cancelled and is_cancelled():
-            part.unlink(missing_ok=True)
+            _safe_unlink(part)
             raise UpdateError("已取消下载。")
         try:
             _download_to(asset, url, part, progress, is_cancelled)
-            part.replace(dest)
+            try:
+                part.replace(dest)
+            except Exception as exc:                          # noqa: BLE001
+                # 临时文件写完了却放不到位：磁盘满/目标被占用/无权限。
+                # 换镜像重下也解决不了，直接给可读原因。
+                _safe_unlink(part)
+                raise _FatalUpdateError(friendly_error(exc)) from exc
             return dest
+        except _FatalUpdateError as exc:
+            _safe_unlink(part)
+            raise exc
         except UpdateError as exc:
             last_err = exc
-            part.unlink(missing_ok=True)
+            _safe_unlink(part)
             # 取消是用户意图，不要回退到下一个源
             if "已取消" in str(exc):
                 raise
             continue
         except Exception as exc:                       # noqa: BLE001
             last_err = exc
-            part.unlink(missing_ok=True)
+            _safe_unlink(part)
             continue
 
-    raise UpdateError(f"下载失败（已尝试 {len(attempts)} 个源）：{last_err}")
+    if isinstance(last_err, UpdateError):
+        raise UpdateError(f"下载失败（已尝试 {len(attempts)} 个源）：{last_err}")
+    raise UpdateError(
+        f"下载失败（已尝试 {len(attempts)} 个源）："
+        f"{friendly_error(last_err) if last_err else '未知错误'}")
 
 
 def _download_to(asset: ReleaseAsset, url: str, part: Path,
                  progress, is_cancelled) -> None:
-    """把 asset 下载到 part（临时文件）。"""
+    """把 asset 下载到 part（临时文件）。
+
+    网络类失败统一转成 UpdateError（由上层换下一个源重试）；
+    本机写入类失败（磁盘满/无权限/被占用）是致命的，不重试，直接报可读原因。
+    """
     req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT,
         "Accept": "application/octet-stream",
     })
+    resp = None
     try:
-        with urllib.request.urlopen(req, timeout=MIRROR_TIMEOUT) as resp:
-            total = int(resp.headers.get("Content-Length") or asset.size or 0)
-            done = 0
-            with open(part, "wb") as f:
-                while True:
-                    if is_cancelled and is_cancelled():
-                        raise UpdateError("已取消下载。")
+        resp = urllib.request.urlopen(req, timeout=MIRROR_TIMEOUT)
+        total = int(resp.headers.get("Content-Length") or asset.size or 0)
+        done = 0
+        try:
+            f = open(part, "wb")
+        except Exception as exc:                           # noqa: BLE001
+            raise _FatalUpdateError(friendly_error(exc)) from exc
+        with f:
+            while True:
+                if is_cancelled and is_cancelled():
+                    raise UpdateError("已取消下载。")
+                try:
                     chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
+                except UpdateError:
+                    raise
+                except TimeoutError as exc:
+                    raise UpdateError("下载超时：网络长时间没有响应。") from exc
+                except Exception as exc:                  # noqa: BLE001
+                    raise UpdateError(
+                        "下载中断：网络连接断开或服务器提前关闭了连接。\n"
+                        f"原始错误: {type(exc).__name__}: {exc}") from exc
+                if not chunk:
+                    break
+                try:
                     f.write(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done, total)
-    except UpdateError:
+                    f.flush()
+                except Exception as exc:                  # noqa: BLE001
+                    if (is_disk_full(exc) or is_file_in_use(exc)
+                            or is_permission(exc)):
+                        raise _FatalUpdateError(friendly_error(exc)) from exc
+                    raise UpdateError(friendly_error(exc)) from exc
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+    except (UpdateError, _FatalUpdateError):
         raise
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
-        raise UpdateError(f"{exc.reason}") from exc
+        raise UpdateError(f"连不上下载源：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise UpdateError("下载超时：网络长时间没有响应。") from exc
     except Exception as exc:                       # noqa: BLE001
-        raise UpdateError(f"{type(exc).__name__}: {exc}") from exc
+        raise UpdateError(friendly_error(exc)) from exc
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
 
 def sha256_of(path: Path, *, chunk: int = 1024 * 1024) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(chunk)
-            if not b:
-                break
-            h.update(b)
+    try:
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(chunk)
+                if not b:
+                    break
+                h.update(b)
+    except Exception as exc:                                   # noqa: BLE001
+        raise UpdateError(f"读取下载文件失败：{friendly_error(exc)}") from exc
     return h.hexdigest()
 
 
@@ -507,10 +589,19 @@ def launch_installer(file: Path, *, silent: bool = False) -> None:
     """拉起安装程序。调用后本进程应立即退出。"""
     plat = current_platform()
     suffix = file.suffix.lower()
+    try:
+        _launch_installer(file, plat, suffix, silent)
+    except UpdateError:
+        raise
+    except Exception as exc:                                   # noqa: BLE001
+        raise UpdateError(
+            f"无法启动安装程序：{file}\n{friendly_error(exc)}\n"
+            f"请手动运行该文件，或到发布页下载。") from exc
 
+
+def _launch_installer(file: Path, plat: str, suffix: str, silent: bool) -> None:
     if plat == "windows":
         args = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS" if silent else ""
-        exe = Path(sys.executable).resolve()
         if getattr(sys, "frozen", False):
             script = Path(tempfile.gettempdir()) / "lumen_update.bat"
             script.write_text(
@@ -584,24 +675,31 @@ def install_hint(file: Path) -> str:
 def update_cache_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
     p = Path(base) / "Lumen" / "update"
-    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:                                   # noqa: BLE001
+        raise UpdateError(f"无法创建更新缓存目录：{p}\n{friendly_error(exc)}") from exc
     return p
 
 
 def cleanup_old_downloads(keep: Path | None = None) -> None:
-    """清掉上次残留的 .part 与旧包，避免缓存无限增长。"""
-    d = update_cache_dir()
-    for p in d.iterdir():
-        if not p.is_file():
-            continue
-        if keep is not None and p == keep:
-            continue
-        if p.suffix == ".part" or p.suffix in (".exe", ".dmg", ".zip",
-                                               ".deb", ".AppImage"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+    """清掉上次残留的 .part 与旧包，避免缓存无限增长。
+
+    清理是尽力而为：目录建不出来/被占用/没权限都不能拦住更新本身，
+    所有异常在这里吞掉。
+    """
+    try:
+        d = update_cache_dir()
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            if keep is not None and p == keep:
+                continue
+            if p.suffix == ".part" or p.suffix in (".exe", ".dmg", ".zip",
+                                                   ".deb", ".AppImage"):
+                _safe_unlink(p)
+    except Exception:
+        pass
 
 
 def human_size(n: int) -> str:

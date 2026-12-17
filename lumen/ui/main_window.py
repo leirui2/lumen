@@ -4,24 +4,55 @@ from __future__ import annotations
 
 import html
 import time
+from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QPixmap
+from PySide6.QtCore import (QEvent, QObject, QRunnable, QSettings, QSize,
+                            QThreadPool, QTimer, Qt, Signal)
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
-                               QMenu, QMessageBox, QSplitter, QStackedLayout,
-                               QSystemTrayIcon, QToolButton, QWidget)
+                               QMenu, QMessageBox, QSpinBox, QSplitter,
+                               QStackedLayout, QSystemTrayIcon, QToolButton,
+                               QWidget)
 
 from ..config import (add_recent_folder, clear_recent_folders,
                       recent_folders, settings)
+from ..core.colormap import COLORMAP_LABELS
 from ..core.convert import has_transparency, to_qimage
-from ..core.errors import DecoderUnavailable, LumenError
+from ..core.errors import (DecoderUnavailable, LumenError, friendly_error)
+from ..core.frames import FrameWindow, PlaybackState, prefetch_order
+from ..core.measure import compute_measurement
 from ..core.registry import ALL_EXT, open_source
 from ..core.source import ImageSource
 from .file_panel import FilePanel
 from .image_view import ImageView
 from .info_panel import InfoPanel, human_size
 from .theme import DARK_QSS
+
+
+class _PrefetchSignals(QObject):
+    done = Signal(int, int, object)      # epoch, index, array | None
+
+
+_PREFETCH_SIGNALS = _PrefetchSignals()
+
+
+class _FramePrefetchTask(QRunnable):
+    """后台预读一帧并渲染成显示数组（worker 线程不碰任何 Qt 控件）。"""
+
+    def __init__(self, epoch: int, index: int, render_fn) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._epoch = int(epoch)
+        self._index = int(index)
+        self._fn = render_fn
+
+    def run(self) -> None:
+        try:
+            arr = self._fn()
+        except Exception:
+            arr = None
+        _PREFETCH_SIGNALS.done.emit(self._epoch, self._index, arr)
 
 FILE_FILTER = (
     "所有支持的文件 (" + " ".join(f"*{e}" for e in sorted(ALL_EXT)) + ");;"
@@ -71,6 +102,27 @@ class MainWindow(QMainWindow):
         self._is_primary = True
         self._peer_windows: list[MainWindow] = []
 
+        # ---- 显示状态 / 伪彩 / 测量 / 播放预读 ----
+        self._display_arr = None          # 当前显示的 uint8 数组
+        self._win_current: tuple[float, float] | None = None
+        self._win_state = None
+        self._color_note = ""
+        try:
+            _cm = str(settings().get("colormap", "gray") or "gray")
+        except Exception:
+            _cm = "gray"
+        self._colormap = _cm if _cm in COLORMAP_LABELS else "gray"
+        self._voi_lut: int | None = None
+        self._last_measure = None
+        self._measure_kind: str | None = None
+        self._prefetch_source: ImageSource | None = None
+        self._frame_cache = FrameWindow()
+        self._play_state: PlaybackState | None = None
+        self._prefetch_epoch = 0
+        self._prefetch_inflight: set[int] = set()
+        self._prefetch_queue: deque[int] = deque()
+        self._prefetch_width = 0
+
         # ---- 中央：叠一层提示文字 --------------------------------------
         self.view = ImageView()
         self.file_panel = FilePanel()
@@ -110,8 +162,20 @@ class MainWindow(QMainWindow):
         self.view.windowDragStarted.connect(self._on_win_drag_start)
         self.view.windowDragged.connect(self._on_win_drag)
         self.view.windowDragFinished.connect(self._on_win_drag_end)
+        self.view.measureCompleted.connect(self._on_measure_completed)
         self.file_panel.currentChanged.connect(self._on_list_current)
         self.file_panel.fileActivated.connect(self.open_path)
+
+        # ---- 多帧播放定时器 / 预读线程池 ----
+        self._play_timer = QTimer(self)
+        self._play_timer.timeout.connect(self._on_play_tick)
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setInterval(0)
+        self._prefetch_timer.timeout.connect(self._pump_prefetch)
+        self._prefetch_pool = QThreadPool(self)
+        self._prefetch_pool.setMaxThreadCount(1)
+        _PREFETCH_SIGNALS.done.connect(
+            self._on_prefetch_done, Qt.ConnectionType.QueuedConnection)
 
         self._restore_geometry()
         self._restore_geometry = lambda: None   # 新窗口不再重复覆盖位置
@@ -173,6 +237,33 @@ class MainWindow(QMainWindow):
                                    None, "让 Lumen 成为图片 / DICOM 的默认打开方式")
         self.act_settings = self._act("设置…", self._open_settings, None,
                                       "自定义镜像列表等设置")
+        self.act_raw_options = self._act("RAW 解码选项…", self._open_raw_options, None,
+                                         "相机 RAW 的 demosaic 算法与半尺寸开关")
+
+        # ---- 多帧播放（P0-2）----
+        self.act_play = self._act("播放序列", self._toggle_play, "Space",
+                                  "多帧序列播放 / 暂停（空格）")
+        self.act_play.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.act_play.setEnabled(False)
+
+        # ---- 测量工具（P1-1）----
+        self.act_measure_len = self._act(
+            "长度测量", lambda checked=False: self._on_measure_action("length", checked),
+            "M", "左键拖动测量长度；Esc 退出")
+        self.act_measure_angle = self._act(
+            "角度测量", lambda checked=False: self._on_measure_action("angle", checked),
+            "Shift+M", "依次点 3 个点测量夹角（第 2 个是顶点）；Esc 退出")
+        self.act_measure_rect = self._act(
+            "矩形 ROI", lambda checked=False: self._on_measure_action("rect", checked),
+            "Ctrl+M", "左键拖出矩形，统计均值/标准差/面积；Esc 退出")
+        self._measure_group = QActionGroup(self)
+        self._measure_group.setExclusive(False)
+        for a in (self.act_measure_len, self.act_measure_angle, self.act_measure_rect):
+            a.setCheckable(True)
+            a.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+            self._measure_group.addAction(a)
+        self.act_measure_clear = self._act(
+            "清除测量", self._clear_measures, "Ctrl+Shift+M", "清除当前图的全部测量标注")
 
         # 方向键也翻页（列表未拦截时生效）
         self.act_prev.setShortcuts([QKeySequence("PgUp"), QKeySequence("Left")])
@@ -240,11 +331,24 @@ class MainWindow(QMainWindow):
         m_view.addAction(self.act_checker)
         m_view.addAction(self.act_icc)
         m_view.addAction(self.act_win_reset)
+        # 伪彩 / DICOM VOI LUT 子菜单（P1-2），内容随当前文件重建
+        self._cmap_menu = m_view.addMenu("伪彩")
         m_view.addSeparator()
         m_view.addAction(self.act_cutout)
+        self._rebuild_colormap_menu()
         m_frame = mb.addMenu("序列(&S)")
         m_frame.addAction(self.act_prev_frame)
         m_frame.addAction(self.act_next_frame)
+        m_frame.addSeparator()
+        m_frame.addAction(self.act_play)
+        m_tool = mb.addMenu("工具(&T)")
+        m_tool.addAction(self.act_measure_len)
+        m_tool.addAction(self.act_measure_angle)
+        m_tool.addAction(self.act_measure_rect)
+        m_tool.addSeparator()
+        m_tool.addAction(self.act_measure_clear)
+        m_tool.addSeparator()
+        m_tool.addAction(self.act_raw_options)
         m_help = mb.addMenu("帮助(&H)")
         m_help.addAction(self.act_update)
         m_help.addSeparator()
@@ -258,6 +362,34 @@ class MainWindow(QMainWindow):
         self._lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         sb.addWidget(self._lbl_info, 1)
         sb.addPermanentWidget(self._lbl_zoom)
+
+        # ---- 多帧播放控件（只在多帧文件显示）----
+        self._lbl_fps = QLabel("帧率")
+        self._lbl_fps.setObjectName("hint")
+        self._sp_fps = QSpinBox()
+        self._sp_fps.setRange(1, 60)
+        self._sp_fps.setSuffix(" fps")
+        self._sp_fps.setToolTip("播放帧率（1–60 fps）")
+        self._sp_fps.setMinimumWidth(74)
+        try:
+            _fps = int(round(float(settings().get("playback_fps", 10) or 10)))
+        except Exception:
+            _fps = 10
+        self._sp_fps.blockSignals(True)
+        self._sp_fps.setValue(max(1, min(60, _fps)))
+        self._sp_fps.blockSignals(False)
+        self._sp_fps.valueChanged.connect(self._on_fps_changed)
+        self._btn_play = QToolButton()
+        self._btn_play.setObjectName("playToggle")
+        self._btn_play.setText("▶ 播放")
+        self._btn_play.setToolTip("播放 / 暂停多帧序列（空格）")
+        self._btn_play.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._btn_play.clicked.connect(self._toggle_play)
+        for w in (self._lbl_fps, self._sp_fps, self._btn_play):
+            w.setVisible(False)
+            sb.addPermanentWidget(w)
+        self._update_play_ui()
 
     # ================= 文件入口 ========================================
     def open_file_dialog(self) -> None:
@@ -435,9 +567,221 @@ class MainWindow(QMainWindow):
     def _step_frame(self, delta: int) -> None:
         if not self._source or (self._meta and self._meta.frames <= 1):
             return
+        # 手动翻帧时先暂停播放，避免定时器同时抢着前进
+        if self._play_state and self._play_state.playing:
+            self._stop_playback()
         frames = self._meta.frames
-        self._frame = max(0, min(frames - 1, self._frame + delta))
-        self._reload(self._target_width(), keep_fit=True)
+        nxt = max(0, min(frames - 1, self._frame + delta))
+        if nxt == self._frame:
+            return
+        self._goto_frame(nxt)
+
+    # ---- 多帧播放与预读（P0-2）-----------------------------------------
+    def _ensure_play_state(self) -> PlaybackState | None:
+        if self._meta is None or self._meta.frames <= 1:
+            self._play_state = None
+            return None
+        if self._play_state is None or self._play_state.total != self._meta.frames:
+            try:
+                fps = float(settings().get("playback_fps", 10) or 10)
+            except Exception:
+                fps = 10.0
+            self._play_state = PlaybackState(self._meta.frames, fps, self._frame)
+        self._sync_fps_spin()
+        return self._play_state
+
+    def _sync_fps_spin(self) -> None:
+        sp = getattr(self, "_sp_fps", None)
+        if sp is None:
+            return
+        fps = int(round(self._play_state.fps)) if self._play_state else 10
+        sp.blockSignals(True)
+        sp.setValue(max(1, min(60, fps)))
+        sp.blockSignals(False)
+
+    def _toggle_play(self) -> None:
+        st = self._ensure_play_state()
+        if st is None:
+            self._notify("当前不是多帧文件，无法播放")
+            return
+        if st.playing:
+            st.pause()
+            self._play_timer.stop()
+        else:
+            st.set_index(self._frame)
+            if st.start():
+                self._play_timer.start(st.interval_ms())
+                self._start_prefetch()
+            else:
+                self._play_timer.stop()
+        self._update_play_ui()
+
+    def _stop_playback(self) -> None:
+        timer = getattr(self, "_play_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        if self._play_state is not None:
+            self._play_state.pause()
+        if getattr(self, "_btn_play", None) is not None:
+            self._update_play_ui()
+
+    def _on_play_tick(self) -> None:
+        st = self._play_state
+        if st is None or not st.playing:
+            self._play_timer.stop()
+            return
+        idx = st.advance()
+        self._goto_frame(idx, from_playback=True)
+
+    def _on_fps_changed(self, value: int) -> None:
+        st = self._ensure_play_state()
+        if st is not None:
+            st.set_fps(float(value))
+            if self._play_timer.isActive():
+                self._play_timer.setInterval(st.interval_ms())
+        try:
+            s = settings()
+            s.set("playback_fps", float(value))
+            s.save()
+        except Exception:
+            pass
+
+    def _update_play_ui(self) -> None:
+        multi = bool(self._meta is not None and self._meta.frames > 1)
+        playing = bool(self._play_state is not None and self._play_state.playing)
+        btn = getattr(self, "_btn_play", None)
+        if btn is not None:
+            btn.setVisible(multi)
+            self._sp_fps.setVisible(multi)
+            self._lbl_fps.setVisible(multi)
+            btn.setText("⏸ 暂停" if playing else "▶ 播放")
+        act = getattr(self, "act_play", None)
+        if act is not None:
+            act.setEnabled(multi)
+            act.setText("暂停播放" if playing else "播放序列")
+            self.act_prev_frame.setEnabled(multi)
+            self.act_next_frame.setEnabled(multi)
+
+    def _goto_frame(self, index: int, from_playback: bool = False) -> None:
+        """切换到指定帧：优先用 ±32 帧缓存，没有则同步解码并预读。"""
+        if self._meta is None or self._source is None:
+            return
+        index = max(0, min(self._meta.frames - 1, int(index)))
+        self._frame = index
+        if self._play_state is not None:
+            self._play_state.set_index(index)
+        self._frame_cache.set_center(index)
+        cached = self._frame_cache.get(index)
+        if cached is not None:
+            self._apply_array(cached, keep_fit=True)
+            if not from_playback:
+                self.info_panel.set_meta(self._meta, None)
+            self._update_status()
+        else:
+            self._reload(self._target_width(), keep_fit=True)
+        self._update_play_ui()
+        self._start_prefetch()
+
+    # ---- 预读（后台线程 + 有界窗口）-------------------------------------
+    def _invalidate_frame_cache(self) -> None:
+        self._prefetch_epoch += 1
+        self._prefetch_width = 0
+        cache = getattr(self, "_frame_cache", None)
+        if cache is not None:
+            cache.clear()
+        queue = getattr(self, "_prefetch_queue", None)
+        if queue is not None:
+            queue.clear()
+        inflight = getattr(self, "_prefetch_inflight", None)
+        if inflight is not None:
+            inflight.clear()
+        timer = getattr(self, "_prefetch_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        pool = getattr(self, "_prefetch_pool", None)
+        if pool is not None:
+            try:
+                pool.clear()
+            except Exception:
+                pass
+
+    def _start_prefetch(self, center: int | None = None) -> None:
+        """按当前帧组织 ±32 帧预读；调窗拖拽中不预读。"""
+        if (self._source is None or self._meta is None
+                or self._meta.frames <= 1 or self._play_state is None):
+            return
+        center = self._frame if center is None else int(center)
+        if center < 0 or center >= self._meta.frames:
+            return
+        tw = max(256, min(self._target_width(), 4096))
+        if self._prefetch_width and self._prefetch_width != tw:
+            # 视口宽度变了：旧尺寸的缓存作废
+            self._invalidate_frame_cache()
+        self._prefetch_width = tw
+        self._frame_cache.set_center(center)
+        if self._win_state is not None:
+            return
+        if self._prefetch_source is None:
+            try:
+                self._prefetch_source = open_source(self._meta.path)
+            except Exception:
+                self._prefetch_source = None
+                return
+        order = prefetch_order(center, self._meta.frames, ahead=32, behind=8)
+        self._prefetch_queue.clear()
+        for i in order:
+            if i in self._frame_cache or i in self._prefetch_inflight:
+                continue
+            self._prefetch_queue.append(i)
+        if self._prefetch_queue:
+            self._pump_prefetch()
+
+    def _pump_prefetch(self) -> None:
+        if self._meta is None or self._prefetch_source is None:
+            self._prefetch_timer.stop()
+            return
+        while self._prefetch_queue and not self._prefetch_inflight:
+            idx = self._prefetch_queue.popleft()
+            if idx in self._frame_cache or idx == self._frame:
+                continue
+            self._prefetch_inflight.add(idx)
+            epoch = self._prefetch_epoch
+            tw = self._prefetch_width or self._target_width()
+            opts = self._render_opts()
+            source = self._prefetch_source
+            cm = opts.get("colormap")
+            c = opts.get("center")
+            w = opts.get("width")
+            voi = opts.get("voi_lut")
+
+            def render(index=idx, _src=source, _tw=tw, _cm=cm,
+                       _c=c, _w=w, _v=voi):
+                from ..core.dicom import DicomSource
+                kw = {}
+                if _cm and _cm != "gray":
+                    kw["colormap"] = _cm
+                if isinstance(_src, DicomSource):
+                    if _v is not None:
+                        kw["voi_lut"] = _v
+                    elif _c is not None and _w is not None:
+                        kw["center"] = _c
+                        kw["width"] = _w
+                return _src.render(index, _tw, **kw)
+
+            self._prefetch_pool.start(_FramePrefetchTask(epoch, idx, render))
+        if not self._prefetch_queue:
+            self._prefetch_timer.stop()
+
+    def _on_prefetch_done(self, epoch: int, index: int, arr) -> None:
+        if epoch != self._prefetch_epoch:
+            return                      # 过期结果（换了文件/窗口/尺寸），丢弃
+        self._prefetch_inflight.discard(index)
+        if arr is not None and self._meta is not None:
+            try:
+                self._frame_cache.put(index, arr)
+            except Exception:
+                pass
+        self._pump_prefetch()
 
     # ================= 加载 ============================================
     def _target_width(self) -> int:
@@ -470,6 +814,8 @@ class MainWindow(QMainWindow):
         c, w = getattr(self, "_win_current", None) or base
         # st = [基准WC, 基准WW, 累积dx, 累积dy]
         self._win_state = [float(c), float(w), 0.0, 0.0]
+        # 窗变了，预读缓存里的帧是用旧窗渲染的 → 作废；拖完再重建
+        self._invalidate_frame_cache()
 
     def _on_win_drag(self, dx: float, dy: float) -> None:
         if not getattr(self, "_win_state", None):
@@ -506,6 +852,8 @@ class MainWindow(QMainWindow):
 
     def _on_win_drag_end(self) -> None:
         self._win_state = None
+        # 拖拽结束：按新窗重建预读缓存
+        self._start_prefetch()
 
     def _reload_window(self, center: float, width: float) -> None:
         """只重算窗，不重新解码像素 —— 走 DicomSource 内部的单帧缓存。"""
@@ -513,8 +861,10 @@ class MainWindow(QMainWindow):
         if not isinstance(self._source, DicomSource):
             return
         try:
-            arr = self._source.render(self._frame, self._target_width(),
-                                      center=center, width=width)
+            opts: dict = {"center": center, "width": width}
+            if self._colormap and self._colormap != "gray":
+                opts["colormap"] = self._colormap
+            arr = self._source.render(self._frame, self._target_width(), **opts)
             qimg, keep = to_qimage(arr)
             from PySide6.QtGui import QPixmap
             pm = QPixmap.fromImage(qimg)
@@ -527,6 +877,11 @@ class MainWindow(QMainWindow):
                 self.view.resetTransform()
                 self.view.scale(scale, scale)
             self._decoded_w = int(arr.shape[1])
+            self._display_arr = arr
+            try:
+                self.info_panel.set_histogram(arr)      # P1-4：调窗实时刷新
+            except Exception:
+                pass
             self._lbl_info.setText(
                 f"{self._meta.path.name if self._meta else ''}　·　"
                 f"WW {width:.0f} / WC {center:.0f}")
@@ -539,8 +894,10 @@ class MainWindow(QMainWindow):
         from ..core.dicom import DicomSource
         if isinstance(self._source, DicomSource):
             base = self._source.default_window()
+            self._invalidate_frame_cache()
             if base:
                 self._reload_window(*base)
+            self._start_prefetch()
 
     # ---- 色彩管理 ------------------------------------------------------
     def _target_color_space(self):
@@ -600,6 +957,22 @@ class MainWindow(QMainWindow):
             "%APPDATA%\\Lumen\\settings.json 的 max_full_pixels，\n"
             "或先用「批量导出」把图缩小到可处理尺寸。")
 
+    def _render_opts(self) -> dict:
+        """当前生效的显示选项（伪彩 / VOI LUT / 调窗）—— 所有渲染入口共用。"""
+        opts: dict = {}
+        if self._colormap and self._colormap != "gray":
+            opts["colormap"] = self._colormap
+        from ..core.dicom import DicomSource
+        if isinstance(self._source, DicomSource):
+            if self._voi_lut is not None:
+                opts["voi_lut"] = self._voi_lut
+            elif self._win_current:
+                opts["center"], opts["width"] = self._win_current
+        return opts
+
+    def _render_current(self, target_w):
+        return self._source.render(self._frame, target_w, **self._render_opts())
+
     def _load_file(self, path: Path) -> None:
         if self._loading:
             return
@@ -607,29 +980,42 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         t0 = time.perf_counter()
         try:
+            self._stop_playback()
             self._close_source()
+            self.view.clear_measures()
+            self._exit_measure_mode()
+            self._voi_lut = None
+            self._win_current = None
+            self._win_state = None
+            self._last_measure = None
+            self._play_state = None
             src = open_source(path)
             self._source = src
             self._meta = src.meta
             self._frame = 0
-            arr = src.render(0, self._target_width())
+            arr = self._render_current(self._target_width())
             dt = (time.perf_counter() - t0) * 1000
             self._apply_array(arr)
             self.info_panel.set_meta(src.meta, dt)
             self._update_title()
             self._hide_hint()
+            self._rebuild_colormap_menu()
+            self._ensure_play_state()
+            self._update_play_ui()
             self._update_status()
+            self._start_prefetch()
         except DecoderUnavailable as exc:
             self._show_error(path, str(exc), kind="缺依赖")
         except LumenError as exc:
             self._show_error(path, str(exc))
         except Exception as exc:  # 兜底：任何解码异常都不许炸窗口
-            self._show_error(path, f"{type(exc).__name__}: {exc}")
+            self._show_error(path, friendly_error(exc))
         finally:
             QApplication.restoreOverrideCursor()
             self._loading = False
 
-    def _apply_array(self, arr) -> None:
+    def _apply_array(self, arr, keep_fit: bool = True) -> None:
+        self._display_arr = arr
         qimg, keep = to_qimage(arr)
         # ICC 色彩管理：目标是显示器配置，源取图像内嵌 ICC。
         # 关掉时原样返回，不影响性能与正确性（只是颜色可能偏饱和）。
@@ -648,8 +1034,14 @@ class MainWindow(QMainWindow):
             self._color_note = ""
         pm = QPixmap.fromImage(qimg)
         self._keepalive = keep
-        self.view.set_pixmap(pm, keep_fit=True, has_alpha=has_transparency(arr))
+        self.view.set_pixmap(pm, keep_fit=keep_fit, has_alpha=has_transparency(arr))
+        if self._meta is not None:
+            self.view.set_source_size(self._meta.width, self._meta.height)
         self._decoded_w = int(arr.shape[1])
+        try:
+            self.info_panel.set_histogram(arr)          # P1-4
+        except Exception:
+            pass
 
     def _reload(self, target_w: int | None, keep_fit: bool = True) -> None:
         if not self._source:
@@ -657,22 +1049,24 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         t0 = time.perf_counter()
         try:
-            arr = self._source.render(self._frame, target_w)
+            arr = self._render_current(target_w)
             dt = (time.perf_counter() - t0) * 1000
-            qimg, keep = to_qimage(arr)
-            pm = QPixmap.fromImage(qimg)
-            self._keepalive = keep
-            self.view.set_pixmap(pm, keep_fit=keep_fit, has_alpha=has_transparency(arr))
-            self._decoded_w = int(arr.shape[1])
+            self._apply_array(arr, keep_fit=keep_fit)
             if self._meta:
                 self.info_panel.set_meta(self._meta, dt)
             self._update_status()
+        except LumenError as exc:
+            self._show_error(self._source.path, str(exc))
         except Exception as exc:
-            self._show_error(self._source.path, f"{type(exc).__name__}: {exc}")
+            self._show_error(self._source.path, friendly_error(exc))
         finally:
             QApplication.restoreOverrideCursor()
 
     def _close_source(self) -> None:
+        self._stop_playback()
+        self._invalidate_frame_cache()
+        self._prefetch_source = None
+        self._display_arr = None
         if self._source:
             try:
                 self._source.close()
@@ -757,6 +1151,174 @@ class MainWindow(QMainWindow):
         if self._source:
             self._reload(self._target_width(), keep_fit=True)
 
+    # ================= 伪彩 / VOI LUT（P1-2）=============================
+    def _rebuild_colormap_menu(self) -> None:
+        menu = getattr(self, "_cmap_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        self._cmap_actions = {}
+        for key, label in COLORMAP_LABELS.items():
+            a = menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self._voi_lut is None and key == self._colormap)
+            a.triggered.connect(lambda _=False, k=key: self._set_colormap(k))
+            self._cmap_actions[key] = a
+        luts = []
+        from ..core.dicom import DicomSource
+        if isinstance(self._source, DicomSource):
+            try:
+                luts = self._source.voi_luts()
+            except Exception:
+                luts = []
+        if luts:
+            menu.addSeparator()
+            for i, info in enumerate(luts):
+                name = info.get("name") or f"VOI LUT #{i + 1}"
+                a = menu.addAction(f"VOI LUT：{name}")
+                a.setCheckable(True)
+                a.setChecked(self._voi_lut == i)
+                a.setToolTip(
+                    f"文件自带 VOI LUT：{info.get('entries', 0)} 项，"
+                    f"起始值 {info.get('first', 0)}")
+                a.triggered.connect(lambda _=False, idx=i: self._set_voi_lut(idx))
+        menu.addSeparator()
+        a_reset = menu.addAction("恢复默认（灰度 + 文件窗）")
+        a_reset.triggered.connect(lambda _=False: self._reset_display_style())
+
+    def _after_display_change(self) -> None:
+        self._invalidate_frame_cache()
+        self._rebuild_colormap_menu()
+        if self._source is not None:
+            self._reload(self._target_width(), keep_fit=self.view.is_fit_mode())
+            self._start_prefetch()
+
+    def _set_colormap(self, key: str) -> None:
+        if key not in COLORMAP_LABELS:
+            return
+        self._colormap = key
+        self._voi_lut = None
+        try:
+            s = settings()
+            s.set("colormap", key)
+            s.save()
+        except Exception:
+            pass
+        self._after_display_change()
+
+    def _set_voi_lut(self, index: int) -> None:
+        self._voi_lut = int(index)
+        self._colormap = "gray"
+        try:
+            s = settings()
+            s.set("colormap", "gray")
+            s.save()
+        except Exception:
+            pass
+        self._after_display_change()
+
+    def _reset_display_style(self) -> None:
+        self._colormap = "gray"
+        self._voi_lut = None
+        self._win_current = None
+        try:
+            s = settings()
+            s.set("colormap", "gray")
+            s.save()
+        except Exception:
+            pass
+        self._after_display_change()
+
+    # ================= 测量工具（P1-1）===================================
+    def _on_measure_action(self, kind: str, checked: bool) -> None:
+        if not checked:
+            if self.view.measure_tool() == kind:
+                self.view.set_measure_tool(None)
+                self._measure_kind = None
+            return
+        if not self._meta or not self.view.has_image():
+            self._notify("请先打开一张图片再使用测量工具")
+            self._uncheck_measure_actions()
+            return
+        for a, k in ((self.act_measure_len, "length"),
+                     (self.act_measure_angle, "angle"),
+                     (self.act_measure_rect, "rect")):
+            a.setChecked(k == kind)
+        self._measure_kind = kind
+        self.view.set_measure_tool(kind)
+        tips = {
+            "length": "长度测量：按住左键拖动 · Esc 退出",
+            "angle": "角度测量：依次点 3 个点（第 2 个是顶点）· Esc 退出",
+            "rect": "矩形 ROI：按住左键拖出区域，统计均值/标准差/面积 · Esc 退出",
+        }
+        self.statusBar().showMessage(tips.get(kind, ""), 6000)
+
+    def _uncheck_measure_actions(self) -> None:
+        for a in (getattr(self, "act_measure_len", None),
+                  getattr(self, "act_measure_angle", None),
+                  getattr(self, "act_measure_rect", None)):
+            if a is not None:
+                a.setChecked(False)
+
+    def _exit_measure_mode(self) -> None:
+        self._measure_kind = None
+        self._uncheck_measure_actions()
+        try:
+            self.view.set_measure_tool(None)
+            self.statusBar().clearMessage()
+        except Exception:
+            pass
+
+    def _clear_measures(self) -> None:
+        self.view.clear_measures()
+        self._last_measure = None
+        self.statusBar().showMessage("已清除测量标注", 3000)
+
+    def _measure_array(self):
+        """取 ROI 统计用的原始像素数组 → (arr, source_scale)。"""
+        m, src = self._meta, self._source
+        if m is None or src is None:
+            return None, 1.0
+        try:
+            limit = int(settings().max_full_pixels)
+            if m.pixels <= limit:
+                return src.read(self._frame, None), 1.0
+            # 超大图不做全量读取（内存红线）：读一份降采样原始值，
+            # 面积按 source_scale 折算回源像素
+            tw = 1024
+            arr = src.read(self._frame, tw)
+            scale = float(m.width) / max(1, int(arr.shape[1]))
+            return arr, max(1.0, scale)
+        except Exception:
+            return None, 1.0
+
+    def _on_measure_completed(self, mid: int, kind: str, points) -> None:
+        spacing = None
+        slope, intercept = 1.0, 0.0
+        try:
+            if self._source is not None:
+                spacing = self._source.pixel_spacing()
+                slope, intercept = self._source.value_transform()
+        except Exception:
+            spacing, slope, intercept = None, 1.0, 0.0
+
+        arr, scale = None, 1.0
+        pts = [(float(p[0]), float(p[1])) for p in points]
+        if kind == "rect":
+            arr, scale = self._measure_array()
+            if arr is not None and scale != 1.0:
+                pts = [(x / scale, y / scale) for x, y in pts]
+        try:
+            m = compute_measurement(kind, pts, arr, spacing=spacing,
+                                    slope=slope, intercept=intercept,
+                                    source_scale=scale)
+            label = m.label
+        except Exception as exc:
+            m = None
+            label = f"测量计算失败：{type(exc).__name__}"
+        self._last_measure = m
+        self.view.set_measure_label(mid, label)
+
     # ================= 导出 ============================================
     def _export(self, scope: str = "current") -> None:
         from .export_dialog import ExportDialog
@@ -790,6 +1352,23 @@ class MainWindow(QMainWindow):
             s.set("update_mirrors", dlg.value())
             s.save()
             self._notify(f"设置已保存：{dlg.summary()}")
+
+    def _open_raw_options(self) -> None:
+        """RAW 解码选项：demosaic 算法 + 半尺寸开关（P1-3）。"""
+        from .settings_dialog import RawOptionsDialog
+        s = settings()
+        dlg = RawOptionsDialog(str(s.get("raw_demosaic", "AHD") or "AHD"),
+                               bool(s.get("raw_half_size", False)), self)
+        if dlg.exec() == RawOptionsDialog.DialogCode.Accepted:
+            algo, half = dlg.values()
+            s.set("raw_demosaic", algo)
+            s.set("raw_half_size", half)
+            s.save()
+            self._notify(f"RAW 解码选项已保存：{dlg.summary()}")
+            from ..core.raw import CameraRawSource
+            if isinstance(self._source, CameraRawSource):
+                self._invalidate_frame_cache()
+                self._reload(self._target_width(), keep_fit=self.view.is_fit_mode())
 
     def _set_default_app(self) -> None:
         """把 Lumen 关联为图片 / DICOM / RAW 的打开方式。
@@ -925,11 +1504,21 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentWidget(self.view)
 
     def _show_error(self, path: Path, msg: str, kind: str = "无法显示") -> None:
+        self._stop_playback()
+        self._play_state = None
+        self._invalidate_frame_cache()
+        self._display_arr = None
+        self._last_measure = None
+        self._voi_lut = None
+        self._win_current = None
+        self._exit_measure_mode()
         self.view.clear()
         self.info_panel.set_meta(None)
         self._meta = None
         self._lbl_zoom.setText("—")
         self.setWindowTitle(f"{path.name} — Lumen 流明")
+        self._rebuild_colormap_menu()
+        self._update_play_ui()
         # 标题居中，正文/JSON 模板左对齐 —— 否则多行模板会被逐行居中，很难照抄
         body = html.escape(msg).replace("\n", "<br>")
         self._hint.setText(
@@ -1074,6 +1663,12 @@ class MainWindow(QMainWindow):
     # ================= 窗口事件 ========================================
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
+            # 测量模式优先：Esc 先取消正在画的，再退出测量，绝不误关窗口
+            if self.view.measure_tool() is not None:
+                if not self.view.cancel_measure_draft():
+                    self._exit_measure_mode()
+                event.accept()
+                return
             if self._fullscreen:
                 self.toggle_fullscreen()
             else:

@@ -103,6 +103,20 @@ class Settings:
         self.icc_enabled: bool = True
         self.icc_monitor_profile: str = ""        # 空=自动取系统显示器配置
 
+        # ---- 伪彩（P1-2）----
+        # gray / invert / hot / rainbow；只影响灰度图显示，不写入文件
+        self.colormap: str = "gray"
+
+        # ---- 多帧播放（P0-2）----
+        # 播放帧率（1–60 fps），播放条上的数字框与它双向同步
+        self.playback_fps: float = 10.0
+
+        # ---- RAW 解码选项（P1-3）----
+        # demosaic 算法：AHD（默认）/ DCB / VNG / PPG / LINEAR；非法值回退 AHD
+        self.raw_demosaic: str = "AHD"
+        # 强制半尺寸解码（half_size）：像素数 1/4，省约 4 倍内存/时间，画质减半
+        self.raw_half_size: bool = False
+
         # ---- 更新加速 ----
         # GitHub Release 下载走哪些镜像前缀（逗号分隔）。
         # 空字符串 = 不用镜像，只直连；留空则用内置默认列表。

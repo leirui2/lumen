@@ -69,6 +69,13 @@ QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; ba
 QSlider::handle:horizontal:hover { background: #3d8bfd; }
 QLabel#hint { color: #6c727c; }
 QLabel#title { color: #e6e8ec; font-weight: 600; }
+QToolButton#histToggle { background: transparent; color: #c8ccd4; border: none;
+    padding: 2px 4px; text-align: left; font-weight: 600; }
+QToolButton#histToggle:hover { color: #ffffff; background: #24272c; border-radius: 3px; }
+QToolButton#playToggle { background: #2f333a; color: #e2e5ea; border: 1px solid #3a3f47;
+    border-radius: 4px; padding: 2px 10px; }
+QToolButton#playToggle:hover { background: #3a3f47; border-color: #4a5059; }
+QToolButton#playToggle:disabled { background: #202329; color: #6a7079; }
 QMenu { background: #212429; border: 1px solid #33373e; padding: 4px; }
 QMenu::item { padding: 5px 24px 5px 12px; border-radius: 3px; }
 QMenu::item:selected { background: #33465e; }

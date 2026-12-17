@@ -12,10 +12,15 @@ license = { text = "MIT" }
 authors = [{ name = "YG" }]
 keywords = ["image", "viewer", "dicom", "raw", "qt"]
 dependencies = [
-    "PySide6-Essentials>=6.6",
+    "PySide6-Essentials>=6.6,<7",
     "numpy>=1.26",
     "pillow>=10.0",
     "pydicom>=3.0",
+    # DICOM 压缩语法内置解码（JPEG Baseline/Lossless、JPEG-LS、JPEG2000、RLE）。
+    # 打包版会随 exe 一起分发，用户无需 pip。
+    "pylibjpeg>=2.0",
+    "pylibjpeg-libjpeg>=2.0",
+    "pylibjpeg-openjpeg>=2.0",
 ]
 
 [project.optional-dependencies]

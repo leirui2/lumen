@@ -444,7 +444,9 @@ off = file_size - frames * rows * cols * bytes_per_sample * samples_per_pixel
 
 `TransferSyntaxUID` 不是 `1.2.840.10008.1.2` / `.1` / `.2` 时，`ds.pixel_array` 会抛 `RuntimeError`。必须先判断并抛 `DecoderUnavailable`，提示 `pip install pylibjpeg pylibjpeg-openjpeg pylibjpeg-libjpeg`，而不是让用户看一堆堆栈。
 
-> **已知缺口**：装 exe 的用户没有 pip，这条提示等于打不开。这是 P0-1。
+> **已解决（P0-1）**：pylibjpeg 三包（`pylibjpeg` / `pylibjpeg-libjpeg` / `pylibjpeg-openjpeg`）
+> 已升为核心依赖并随打包版分发；压缩多帧走 `pydicom.pixels.pixel_array(path, index=i)` 按帧解码；
+> 缺解码器时仍给出可读的安装提示。详见 §9.1 / §9.2。
 
 ### 4.3 ⚪ 中文机构名会报警告
 
@@ -759,7 +761,111 @@ mmap 在微基准里快 1.7 倍，整流程却慢 60%。微基准只用来"排�
 
 ---
 
-## 9. 改动前自查清单
+## 9. P0/P1 新踩的坑（2026-12-16）
+
+### 9.1 🔴 压缩 DICOM 多帧不能 `ds.pixel_array` —— 必须按帧解码
+
+`pydicom` 的 `ds.pixel_array` 会把整条序列一次解出（60 帧 512²×16bit ≈ +100MB、
+峰值 +200MB）。P0 拍板用按帧 API：
+
+```python
+from pydicom.pixels import pixel_array
+arr = pixel_array(str(path), index=i)      # 只解第 i 帧，与总帧数无关
+```
+
+- pydicom 3.0.2 的 `pydicom.pixels.get_decoder()` **不接受 `index=` 关键字**
+  （会 `TypeError`），别照文档猜，直接测。
+- 压缩单帧传 `index=0` 也合法；`pydicom.pixels.pixel_array` 对未压缩语法同样可用，
+  所以它能统一兜底 seek 失败的路径（RGB、非标准布局）。
+- 测试 `test_compressed_multiframe_decodes_requested_frame_only` 用 monkeypatch
+  记录 `pixel_array(source, index=…)` 的参数，锁死“不许整包解码”。
+
+### 9.2 🔴 pylibjpeg 打包：包名是 `pylibjpeg` / `libjpeg` / `openjpeg`
+
+- **没有** `pylibjpeg_libjpeg`、`pylibjpeg_openjpeg` 这两个顶层 import 名——
+  实际安装出来的顶层包叫 `libjpeg` 与 `openjpeg`（`pylibjpeg` 是公共入口）。
+  写 `hiddenimports=["pylibjpeg_libjpeg"]` 等于没收集，exe 里 J2K 还是打不开。
+- `lumen.spec` 用 `PyInstaller.utils.hooks.collect_all(pkg)` 逐个收
+  `("pylibjpeg", "libjpeg", "openjpeg", "rawpy", "pillow_heif")`，二进制与数据文件一起进包；
+  没装的包 `find_spec` 为 None 就跳过，不挡打包。
+- 依赖写进 `pyproject.toml` 主依赖，CI/本地 `pip install -e .` 自动拿到；
+  `tools/make_samples.py` 里补了 `JPEG2000Lossless` 压缩样本（没有编码器时跳过并提示）。
+- 🔴 `collect_all("rawpy")` 会连 `rawpy.enhance` 一起收进来，它顶部 `import cv2`，
+  PyInstaller 进而把**整个 OpenCV（实测 +134MB：cv2 112MB + libx265 22MB）**打进包。
+  `lumen.spec` 里从 hiddenimports 剔除 `rawpy.enhance`，并把 `cv2` / `torch` 等
+  本机别的项目的大包写进 `excludes` 兜底。2026-12-17 实测目录版 311MB → 199MB。
+- `tools/stamp_version.py 0.2.0` 写入版本后本地构建 `Lumen.exe --version` 输出
+  `Lumen v0.2.0`；`packaging/windows/test_installer.ps1` 现在默认从 `_version.py`
+  读版本（也支持 `-Version 0.2.0` 覆盖），不再硬编码 `0.1.0-test`。
+- 编码样本时 `ds.compress(uid)` 前 `file_meta.TransferSyntaxUID` **必须是未压缩语法**，
+  否则 `ValueError: Only uncompressed datasets may be compressed`。
+
+### 9.3 🟡 VOI LUT 的 LUTData 可能是 bytes，且位宽不总跟 Descriptor 一致
+
+`LUTDescriptor=[256,0,8]`，但 `LUTData` 按 OW 写回来可能是 512 字节（16bit 编码）。
+解析时按 `len(raw)` 判断：`>= n*2` 的 bytes 按 `uint16` 读，否则按 `uint8`；
+16bit 输出表（Descriptor 第三值 >8）再线性压到显示 8bit。按 Descriptor 硬切会拿到错位数据。
+坏条目一律跳过，不能挡住打开文件。
+
+### 9.4 🔴 测量叠加层用 `sceneTransform()` + `viewportTransform()`，别自己算旋转
+
+- 顶点只存**源图像素坐标**；画线时 `item.sceneTransform().map(QPointF(ix, iy))` 映射到场景，
+  再 `viewportTransform().map(scene_pt)` 得到视口坐标画把手/标签（`painter.resetTransform()` 后固定像素尺寸）。
+  这样旋转 90°、换解码宽度（降采样变了）、窗口缩放都自动贴合。
+- `QTransform.inverted()` 在 PySide6 返回 **`(transform, bool)` 元组**；直接 `.map()` 会 `TypeError`。
+- `QGraphicsView.mapToScene` 没有 `QPointF` 重载（老坑 §2.2），视口→源坐标统一走
+  `viewportTransform().inverted()[0].map(QPointF(pos))`，不碰 `mapToScene`。
+- 测量模式 **Esc 必须比“关闭窗口”先处理**：`keyPressEvent` 里先判断
+  `view.measure_tool() is not None` → `cancel_measure_draft()` / 退出测量，否则 Esc 直接把看图窗口关了。
+- 中键平移是测量模式下唯一不冲突的平移方式（左键画标注、右键仍留给调窗）。
+
+### 9.5 🟡 直方图与 ROI 统计都要防“顺手读整图”
+
+- 直方图输入是**显示数组**（已降采样），计数前再抽样到 ≤100 万像素：
+  256 bin `bincount` 在 9M 像素上 ~8ms，调窗拖拽 60fps 会卡；抽到 1M 后 <2ms。
+  纵轴用 `log1p`，否则 DR 暗背景峰把尾部压没。RGB 用整数亮度
+  `(77R+150G+29B)>>8`（uint16 运算，不产生 float32 大中间量）。
+- 矩形 ROI 统计要原始值，但**超过 `max_full_pixels` 时不许 `read(frame, None)`**：
+  改读 `read(frame, 1024)` 降采样原始数组并传 `source_scale = 源宽/数组宽`，
+  面积按 `scale²` 折算；均值/标准差只基于降采样像素（足够判断曝光）。
+- 注意 `DicomSource.read(index, None)` 会把 `_cache` 置 None（只缓存降采样帧的约定），
+  测量后下一轮调窗会重解一帧，可接受，不要为了 ROI 把全帧塞进缓存。
+
+### 9.6 🔴 更新/导出：本机写入失败是“致命”，不能当网络失败去重试镜像
+
+`UpdateError` 分两类：网络失败 → 换镜像/直连重试；**本机写入失败**（磁盘满 ENOSPC、
+winerror 39/112；被占用 winerror 32/33；无权限 5/13）→ 用 `_FatalUpdateError` 立即抛出。
+否则一个磁盘满会白白把 3 个镜像 + 直连各下载一遍，最后还给一句 "HTTP xxx" 类不痛不痒的错误。
+- Windows 共享冲突（winerror 32/33）和磁盘满是 `OSError` 的不同分支，光看 `errno` 抓不到，必须看 `winerror`。
+- `Part.unlink(missing_ok=True)` 自己也可能因为文件被占用抛异常——必须 `_safe_unlink`，
+  否则清理动作会盖住原始失败。
+- `ExportDialog.closeEvent`：线程还在跑时 `quit()+wait()` 超时后必须 `event.ignore()` 并置
+  `_close_when_done=True`，等 `_on_finished` 里再 `accept()`；直接关掉对话框会让
+  QThread 在运行中被销毁 → 进程崩溃。
+- 导出 `_save` 写到一半失败要删掉半截输出（只删本次新建/覆盖的路径），不让用户拿到 0 字节文件。
+
+### 9.7 🟡 27Mpx 内存护栏：样本要分带生成，探针要覆盖 GUI 载入链路
+
+- 一次性用 float32 生成 6000×4500 图会吃 300MB+ 中间量，小内存 CI 会看到“生成脚本自己 OOM”；
+  `make_big_photo` 按 256 行分带计算，峰值只有几十 MB。
+- 护栏两条：`jpeg_27mpx`（`open_source.render(0,1400)` 实测 7.0–8.0MB）与
+  `jpeg_27mpx_gui`（主窗口 `open_path` 实测 6.7–7.1MB，含 QPixmap/直方图整条链路）。
+  阈值 30MB；全量解码 27Mpx RGB 是 81MB + 中间量 ≈110MB，差 14 倍一眼可辨。
+- `tools/gui_probe.py --all` 要跳过隐藏文件：`samples/.gitkeep` 会被 `rglob("*")` 当成样本，
+  导致“成功 N-1 / N”的假红。过滤 `p.name.startswith(".")` 与 `.json`。
+
+### 9.8 🟡 播放预读的线程边界
+
+- 预读任务在 `QThreadPool(maxThreadCount=1)` 里跑，使用**独立的 `ImageSource` 实例**：
+  不能和 GUI 线程共用 `self._source`（`DicomSource._cache` 是单槽，两个线程互相覆盖）。
+- 换文件/调窗/改宽度时 `_prefetch_epoch += 1`、清空 `FrameWindow` 与队列、`pool.clear()`；
+  旧任务回传的 `epoch` 不匹配直接丢弃（与缩略图 generation 同一套路）。
+- 播放时 `_goto_frame` 必须 `frame_cache.set_center(index)` 让窗口外旧帧立刻逐出，
+  否则内存随帧数增长；缓存命中时也不重建信息面板树（10fps 重建 QTreeWidget 会卡）。
+
+---
+
+## 10. 改动前自查清单
 
 提交前过一遍，能挡掉大部分低级事故：
 
@@ -771,5 +877,5 @@ mmap 在微基准里快 1.7 倍，整流程却慢 60%。微基准只用来"排�
 - [ ] 异常路径：文件不存在 / 损坏 / 被占用 / 缺依赖，四种情况是否都给了可读提示且不崩窗口？
 - [ ] 改了 `_version.py` 的语义吗？CI 注入还成立吗？
 - [ ] 新增依赖：`pyproject.toml`、`lumen.spec` 的 `hiddenimports`、安装包体积三处都要同步。
-- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 34 文件 / 174 通过）。
+- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 47 文件 / 387 通过）。
 - [ ] 这次踩的坑补进本文档了吗？

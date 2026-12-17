@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
 MODE = os.environ.get("LUMEN_BUILD_MODE", "onedir").strip().lower()
@@ -54,6 +54,35 @@ hiddenimports = ["pydicom.uid", "pydicom.pixels"]
 hiddenimports += [m for m in collect_submodules("PIL") if "tkinter" not in m.lower()]
 hiddenimports += collect_submodules("pydicom")
 
+# DICOM 压缩语法解码器（pylibjpeg 系列）是运行时按插件动态加载的：
+# pylibjpeg 本身、libjpeg（JPEG Baseline/Lossless/JPEG-LS）与 openjpeg
+# （JPEG2000）都带编译好的 .pyd/.so，必须连二进制与子模块一起收进来，
+# 否则装完 exe 的用户打开 J2K CT 仍然报"缺解码器"（P0-1）。
+# rawpy / pillow-heif / pillow-avif 如果构建环境里装了也一并收。
+def _collect_decoder(pkg):
+    try:
+        import importlib.util
+        if importlib.util.find_spec(pkg) is None:
+            return [], [], []
+        d, b, h = collect_all(pkg)
+        # 测试子模块不进包（还可能把 pytest 等测试依赖拖进来）
+        h = [m for m in h if ".tests" not in m and not m.endswith(".tests")]
+        if pkg == "rawpy":
+            # rawpy.enhance 顶部 import cv2 → PyInstaller 会把整个 OpenCV
+            # 打包进来（实测 +134MB）。Lumen 只用 imread/postprocess/extract_thumb。
+            h = [m for m in h if m != "rawpy.enhance"]
+        return list(d), list(b), list(h)
+    except Exception as exc:                 # 可选依赖缺失不能挡住打包
+        print(f"[lumen.spec] 跳过可选解码器 {pkg}: {exc}")
+        return [], [], []
+
+binaries = []
+for _pkg in ("pylibjpeg", "libjpeg", "openjpeg", "rawpy", "pillow_heif"):
+    _d, _b, _h = _collect_decoder(_pkg)
+    datas += _d
+    binaries += _b
+    hiddenimports += _h
+
 # ---------------------------------------------------------------- 裁剪
 excludes = [
     "tkinter", "unittest", "pydoc", "doctest", "test",
@@ -71,13 +100,15 @@ excludes = [
     "PySide6.QtScxml", "PySide6.QtStateMachine", "PySide6.QtTextToSpeech",
     "PySide6.QtPdf", "PySide6.QtPdfWidgets",
     "matplotlib", "scipy", "pandas", "IPython", "jupyter", "pytest",
+    # 本机 site-packages 里可能装着别的项目的大包：绝不能被可选依赖顺手拖进来
+    "cv2", "torch", "torchvision", "onnxruntime", "tensorrt", "ultralytics",
 ]
 
 # ---------------------------------------------------------------- 分析
 a = Analysis(
     ["run.py"],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

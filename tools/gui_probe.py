@@ -36,8 +36,10 @@ def main(argv: list[str]) -> int:
 
     targets: list[Path] = []
     if "--all" in argv:
+        # 跳过 sidecar（*.json）与占位文件（.gitkeep 等隐藏文件）——它们不是图像
         targets = sorted(p for p in (ROOT / "samples").rglob("*")
-                         if p.is_file() and not p.name.endswith(".json"))
+                         if p.is_file() and not p.name.endswith(".json")
+                         and not p.name.startswith("."))
     else:
         targets = [Path(a).resolve() for a in argv[1:] if not a.startswith("-")]
     if not targets:

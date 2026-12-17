@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBo
 from .. import APP_VERSION_DISPLAY, __version__
 from ..config import settings
 from ..core import updater
+from ..core.errors import friendly_error
 from ..core.updater import ReleaseInfo, ReleaseAsset, UpdateError
 
 
@@ -226,8 +227,7 @@ class UpdateDialog(QDialog):
         self._request_quit()
         if err is not None:
             self._lbl_state.setText("检查失败")
-            msg = str(err) if isinstance(err, UpdateError) else \
-                f"{type(err).__name__}: {err}"
+            msg = str(err) if isinstance(err, UpdateError) else friendly_error(err)
             self._lbl_detail.setText(msg)
             self._btn_action.setVisible(False)
             return
@@ -287,18 +287,29 @@ class UpdateDialog(QDialog):
         if checksum is None:
             self._lbl_detail.setText("注意：本次发布没有可用校验和，将跳过校验。")
 
-        updater.cleanup_old_downloads()
-        self._thread = QThread(self)
-        self._worker = _DownloadWorker(self._asset, checksum,
-                                       updater.update_cache_dir())
-        self._worker.moveToThread(self._thread)
-        # 同 _check：用 invokeMethod + QueuedConnection 在 worker 线程触发
-        QMetaObject.invokeMethod(self._worker, "start",
-                                Qt.ConnectionType.QueuedConnection)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.done.connect(self._on_downloaded)
-        self._thread.finished.connect(self._on_thread_finished)
-        self._thread.start()
+        try:
+            updater.cleanup_old_downloads()
+            dest_dir = updater.update_cache_dir()
+            self._thread = QThread(self)
+            self._worker = _DownloadWorker(self._asset, checksum, dest_dir)
+            self._worker.moveToThread(self._thread)
+            # 同 _check：用 invokeMethod + QueuedConnection 在 worker 线程触发
+            QMetaObject.invokeMethod(self._worker, "start",
+                                    Qt.ConnectionType.QueuedConnection)
+            self._worker.progress.connect(self._on_progress)
+            self._worker.done.connect(self._on_downloaded)
+            self._thread.finished.connect(self._on_thread_finished)
+            self._thread.start()
+        except Exception as exc:                       # noqa: BLE001
+            # 下载目录建不出来（磁盘满/无权限）或线程起不来：恢复界面 + 人话
+            self._thread = None
+            self._worker = None
+            self._bar.setVisible(False)
+            self._btn_action.setEnabled(True)
+            self._btn_close.setEnabled(True)
+            self._lbl_state.setText("下载失败")
+            msg = str(exc) if isinstance(exc, UpdateError) else friendly_error(exc)
+            self._lbl_detail.setText(msg)
 
     def _on_progress(self, done: int, total: int) -> None:
         if total > 0:
@@ -318,8 +329,7 @@ class UpdateDialog(QDialog):
 
         if err is not None:
             self._lbl_state.setText("下载失败")
-            msg = str(err) if isinstance(err, UpdateError) else \
-                f"{type(err).__name__}: {err}"
+            msg = str(err) if isinstance(err, UpdateError) else friendly_error(err)
             self._lbl_detail.setText(msg)
             self._btn_action.setEnabled(True)
             return
@@ -373,12 +383,17 @@ class UpdateDialog(QDialog):
             return
         import subprocess
         d = str(self._file.parent)
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", "/select,", str(self._file)])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(self._file)])
-        else:
-            subprocess.Popen(["xdg-open", d])
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(self._file)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(self._file)])
+            else:
+                subprocess.Popen(["xdg-open", d])
+        except Exception as exc:                       # noqa: BLE001
+            self._lbl_detail.setText(
+                f"无法打开所在文件夹：{friendly_error(exc)}\n"
+                f"文件位置：{self._file}")
 
     def _request_quit(self) -> None:
         """请求 worker 线程的事件循环退出（不阻塞 GUI 线程）。"""

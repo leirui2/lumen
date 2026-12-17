@@ -6,8 +6,28 @@
 #   python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
 #   powershell -File packaging\windows\test_installer.ps1
 
+param(
+    [string]$Version = ""
+)
+
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..\..")
+
+# 版本号默认取 lumen\_version.py 的唯一来源（VERSION + BUILD_NUMBER）
+if (-not $Version) {
+    $src = Get-Content "lumen\_version.py" -Raw -Encoding UTF8
+    $mv = [regex]::Match($src, 'VERSION\s*=\s*"([^"]+)"')
+    $mb = [regex]::Match($src, 'BUILD_NUMBER\s*=\s*(\d+)')
+    if ($mv.Success) {
+        $Version = $mv.Groups[1].Value
+        if ($mb.Success -and [int]$mb.Groups[1].Value -gt 0) {
+            $Version = "$Version.$($mb.Groups[1].Value)"
+        }
+    } else {
+        $Version = "0.1.0"
+    }
+}
+Write-Host "版本: $Version"
 
 $candidates = @(
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -29,7 +49,7 @@ if (-not (Test-Path "dist\Lumen\Lumen.exe")) {
     exit 3
 }
 
-& $iscc "/DMyAppVersion=0.1.0-test" `
+& $iscc "/DMyAppVersion=$Version" `
         "/DMySourceDir=$((Resolve-Path 'dist\Lumen').Path)" `
         "packaging\windows\installer.iss"
 if ($LASTEXITCODE -ne 0) {

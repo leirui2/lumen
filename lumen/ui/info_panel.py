@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHeaderView, QLabel, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QHeaderView, QLabel, QToolButton, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core.source import ImageMeta
+from .histogram import HistogramWidget
 
 
 def human_size(n: int) -> str:
@@ -44,16 +46,56 @@ class InfoPanel(QWidget):
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(4)
         lay.addWidget(self._title)
+
+        # ---- 可折叠直方图（P1-4）----
+        self._hist_open = True
+        self._hist_toggle = QToolButton()
+        self._hist_toggle.setObjectName("histToggle")
+        self._hist_toggle.setCheckable(True)
+        self._hist_toggle.setChecked(True)
+        self._hist_toggle.setAutoRaise(True)
+        self._hist_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._hist_toggle.setText("▾ 直方图")
+        self._hist_toggle.setToolTip("折叠 / 展开直方图（调窗时实时更新）")
+        self._hist_toggle.clicked.connect(self._on_hist_toggle)
+        self._hist = HistogramWidget()
+        lay.addWidget(self._hist_toggle)
+        lay.addWidget(self._hist)
+
         lay.addWidget(self._tree, 1)
         self.setMinimumWidth(220)
 
+    # ---- 直方图接口 -----------------------------------------------------
+    def histogram(self) -> HistogramWidget:
+        return self._hist
+
+    def set_histogram(self, arr) -> None:
+        """更新直方图数据（传入当前显示的 uint8 数组；None 清空）。"""
+        self._hist.set_array(arr)
+
+    def _on_hist_toggle(self, checked: bool | None = None) -> None:
+        open_ = self._hist_toggle.isChecked() if checked is None else bool(checked)
+        self._hist_open = open_
+        self._hist.setVisible(open_)
+        self._hist_toggle.setText("▾ 直方图" if open_ else "▸ 直方图")
+
+    def toggle_histogram(self) -> None:
+        self._hist_toggle.setChecked(not self._hist_toggle.isChecked())
+        self._on_hist_toggle()
+
+    def is_histogram_collapsed(self) -> bool:
+        return not self._hist_open
+
     def clear(self) -> None:
         self._tree.clear()
+        self._hist.clear()
 
     def set_meta(self, meta: ImageMeta | None, load_ms: float | None = None) -> None:
         self._tree.clear()
         if meta is None:
             self._title.setText("信息")
+            self._hist.clear()
             return
         self._title.setText(meta.format)
 

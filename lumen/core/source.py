@@ -73,9 +73,17 @@ class ImageSource(ABC):
 
     # ---- 默认实现 -------------------------------------------------------
     def render(self, index: int = 0, target_w: int | None = None, **opts) -> np.ndarray:
-        """原始数组 → 可显示的 uint8（H,W）或（H,W,3）。"""
+        """原始数组 → 可显示的 uint8（H,W）或（H,W,3）。
+
+        ``colormap``（伪彩名）只对灰度结果生效；彩色图忽略。
+        """
         arr = self.read(index, target_w)
-        return auto_normalize(arr)
+        out = auto_normalize(arr)
+        colormap = opts.get("colormap")
+        if colormap and colormap != "gray" and out.ndim == 2:
+            from .colormap import apply_colormap
+            out = apply_colormap(out, colormap)
+        return out
 
     def thumbnail(self, size: int = 48) -> np.ndarray | None:
         """给文件列表用的极小图。失败返回 None，绝不抛。"""
@@ -96,6 +104,14 @@ class ImageSource(ABC):
         DICOM 与 RAW 属于"原始数据"，不做色彩管理转换。
         """
         return None
+
+    def pixel_spacing(self) -> tuple[float, float] | None:
+        """每像素物理尺寸 (row_mm, col_mm)；没有空间标定返回 None。"""
+        return None
+
+    def value_transform(self) -> tuple[float, float]:
+        """原始像素 → 物理值（如 CT 的 HU）的线性变换 (slope, intercept)。"""
+        return 1.0, 0.0
 
 
 class StaticSource(ImageSource):

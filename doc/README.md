@@ -10,7 +10,7 @@
 ## 一句话现状
 
 Lumen 是一个 Windows 桌面看图器，一个窗口里同时处理 **DICOM 序列 / 相机 RAW / 常见位图**，核心约束是**大图不炸内存**。
-当前版本 **v0.1.0.20**，174 个测试通过，三平台自动构建 + 推送自动发布已跑通。
+当前版本 **v0.2.0**，387 个测试通过，三平台自动构建 + 推送自动发布已跑通。
 
 ## 读完文档该建立的三个直觉
 
@@ -25,7 +25,7 @@ doc/                 本文档目录
 lumen/core/          纯逻辑层，不依赖 Qt Widgets（可单测、可被 CLI 复用）
 lumen/ui/            Qt 界面层，只做呈现与交互
 tools/               开发期脚本（样本生成、内存探针、截图探针、版本注入）
-tests/               174 个用例，pytest
+tests/               387 个用例，pytest
 packaging/windows/   Inno Setup 安装包脚本
 .github/workflows/   ci / build / release
 ```

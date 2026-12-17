@@ -42,6 +42,28 @@ def make_photo(w: int, h: int) -> np.ndarray:
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
+def make_big_photo(w: int = 6000, h: int = 4500) -> np.ndarray:
+    """27Mpx 的整图（用于内存回归护栏）。
+
+    分带生成：整幅一次性算 float32 中间量会吃掉 300MB+，CI 小内存机
+    会看到"生成脚本自己 OOM"。这里每带 256 行，峰值只有几十 MB。
+    """
+    out = np.empty((h, w, 3), np.uint8)
+    band = 256
+    for y0 in range(0, h, band):
+        y1 = min(h, y0 + band)
+        yy = np.arange(y0, y1, dtype=np.float32)[:, None]
+        xx = np.arange(w, dtype=np.float32)[None, :]
+        r = 30 + 190 * (xx / w)
+        g = 50 + 150 * (yy / h)
+        b = 120 + 100 * np.sin(xx / 180.0) * np.cos(yy / 140.0)
+        stripe = (((xx // 37).astype(np.int32)
+                   + (yy // 41).astype(np.int32)) % 2) * 22.0
+        v = np.stack([r + stripe, g + stripe, b + 0.7 * stripe], axis=-1)
+        out[y0:y1] = np.clip(v, 0, 255).astype(np.uint8)
+    return out
+
+
 def make_alpha(w: int, h: int) -> np.ndarray:
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     d = np.sqrt((xx - w / 2) ** 2 + (yy - h / 2) ** 2) / (min(w, h) / 2)
@@ -61,7 +83,7 @@ def make_16bit(w: int, h: int) -> np.ndarray:
 
 # ---------------------------------------------------------------- DICOM ---
 def make_dicom(path: Path, frames: int = 1, rows: int = 512, cols: int = 512,
-               bits: int = 12) -> None:
+               bits: int = 12, compressed: str | None = None) -> None:
     from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
     from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
@@ -112,10 +134,14 @@ def make_dicom(path: Path, frames: int = 1, rows: int = 512, cols: int = 512,
     ds.PixelRepresentation = 0
     ds.RescaleSlope = 1.0
     ds.RescaleIntercept = -1024.0
+    ds.PixelSpacing = [0.5, 0.5]      # 0.5 mm/px：测量换算物理单位（P1-1）
     ds.WindowCenter = 40
     ds.WindowWidth = 400
     ds.NumberOfFrames = frames
     ds.PixelData = vol.tobytes()
+    if compressed:
+        # 压缩样本（J2K）必须先把 file_meta 设成未压缩语法再调 compress()
+        ds.compress(compressed)
     ds.save_as(str(path), enforce_file_format=True)
 
 
@@ -161,11 +187,25 @@ def main(argv: list[str]) -> int:
     Image.fromarray(small).save(dirs["bitmap"] / "small_500x333.webp", quality=80)
     Image.fromarray(small).save(dirs["bitmap"] / "small_500x333.bmp")
     Image.fromarray(photo[::8, ::8][:250, :375]).save(dirs["bitmap"] / "anim_375x250.gif")
+    # 27Mpx 大图：内存护栏（P0-4）拿它当基准
+    Image.fromarray(make_big_photo(6000, 4500)).save(
+        dirs["bitmap"] / "photo_6000x4500.jpg", quality=85)
 
     print(f"[2/5] DICOM 单帧 → {dirs['dcm']}")
     make_dicom(dirs["dcm"] / "ct_single_512.dcm", frames=1)
     print(f"[3/5] DICOM 多帧 → {dirs['dcm']}")
     make_dicom(dirs["dcm"] / "ct_series_60.dcm", frames=60)
+
+    # 压缩语法样本（JPEG2000 Lossless）：需要 pylibjpeg + pylibjpeg-openjpeg。
+    # 没装时跳过并提示，不让样本生成失败（其余样本不依赖它）。
+    try:
+        from pydicom.uid import JPEG2000Lossless
+        make_dicom(dirs["dcm"] / "ct_j2k_single_512.dcm", frames=1,
+                   compressed=JPEG2000Lossless)
+        make_dicom(dirs["dcm"] / "ct_j2k_series_8.dcm", frames=8, rows=256,
+                   cols=256, compressed=JPEG2000Lossless)
+    except Exception as exc:
+        print(f"  跳过压缩 DICOM 样本（需要 pylibjpeg-openjpeg）：{type(exc).__name__}: {exc}")
 
     print(f"[4/5] 裸 RAW + sidecar → {dirs['raw']}")
     make_bare_raw(dirs["raw"])

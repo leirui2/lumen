@@ -7,8 +7,10 @@
     python tools/mem_guard_probe.py <场景>
 
 场景（都输出单行浮点数 = 相对 import 完成后的私有提交增量，单位 MB）：
-    dicom_seek   60 帧 DICOM 读单帧（应 ~0.5MB，全量 pixel_array 会 ~31MB）
-    jpeg_render  6Mpx JPEG 渲染到 800px（应 ~7MB，全量解码会 ~55MB）
+    dicom_seek     60 帧 DICOM 读单帧（应 ~0.5MB，全量 pixel_array 会 ~31MB）
+    jpeg_render    6Mpx JPEG 渲染到 800px（应 ~7MB，全量解码会 ~55MB）
+    jpeg_27mpx     27Mpx JPEG 渲染到 1400px（应个位数 MB，全量解码会 ~110MB）
+    jpeg_27mpx_gui 经主窗口 open_path 载入 27Mpx JPEG（含 QPixmap/直方图等显示链路）
 
 阈值判断在 tests/test_memory_guard.py，不在这里。
 """
@@ -63,18 +65,62 @@ def _probe_jpeg_render() -> float:
         return _private_mb() - base
 
 
+def _probe_jpeg_27mpx() -> float:
+    base = _baseline()
+    from lumen.core.registry import open_source
+    p = ROOT / "samples" / "bitmap" / "photo_6000x4500.jpg"
+    with open_source(p) as src:
+        assert src.meta.width >= 6000 and src.meta.height >= 4500, src.meta
+        out = src.render(0, 1400)
+        assert out.shape[1] <= 1400, f"render 未降采样: {out.shape}"
+        return _private_mb() - base
+
+
+def _probe_jpeg_27mpx_gui() -> float:
+    """离屏启动主窗口 → 空窗基线 → open_path 载入 27Mpx 图 → 量增量。
+
+    这条覆盖的是真实"载入"链路（解码 + QPixmap + 直方图 + 测量缓存等），
+    专抓"某个新面板顺手把整图读进内存"的回归。
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _baseline()
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    from lumen.ui.main_window import MainWindow
+    win = MainWindow()
+    win.resize(1280, 820)
+    win.show()
+    for _ in range(3):
+        app.processEvents()
+
+    p = ROOT / "samples" / "bitmap" / "photo_6000x4500.jpg"
+    if not p.exists():
+        raise AssertionError(f"缺少 27Mpx 样本 {p}（先跑 tools/make_samples.py）")
+    base = _private_mb()
+    win.open_path(p)
+    for _ in range(3):
+        app.processEvents()
+    assert win._meta is not None and win._meta.width >= 6000, "27Mpx 样本未载入"
+    delta = _private_mb() - base
+    win._quitting = True
+    win.close()
+    app.processEvents()
+    return delta
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
-        print("用法: python tools/mem_guard_probe.py <dicom_seek|jpeg_render>", file=sys.stderr)
+    scenes = {
+        "dicom_seek": _probe_dicom_seek,
+        "jpeg_render": _probe_jpeg_render,
+        "jpeg_27mpx": _probe_jpeg_27mpx,
+        "jpeg_27mpx_gui": _probe_jpeg_27mpx_gui,
+    }
+    if len(argv) < 2 or argv[1] not in scenes:
+        print("用法: python tools/mem_guard_probe.py <"
+              + "|".join(scenes) + ">", file=sys.stderr)
         return 2
-    scene = argv[1]
-    if scene == "dicom_seek":
-        v = _probe_dicom_seek()
-    elif scene == "jpeg_render":
-        v = _probe_jpeg_render()
-    else:
-        print(f"未知场景 {scene}", file=sys.stderr)
-        return 2
+    v = scenes[argv[1]]()
     print(f"{v:.1f}")
     return 0
 
