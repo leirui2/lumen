@@ -790,6 +790,11 @@ arr = pixel_array(str(path), index=i)      # 只解第 i 帧，与总帧数无�
   没装的包 `find_spec` 为 None 就跳过，不挡打包。
 - 依赖写进 `pyproject.toml` 主依赖，CI/本地 `pip install -e .` 自动拿到；
   `tools/make_samples.py` 里补了 `JPEG2000Lossless` 压缩样本（没有编码器时跳过并提示）。
+- 🔴 2026-12-17 起 `rawpy` 与 `pillow-heif` 也从"可选"升为**主依赖**（替换看图软件必须内置
+  RAW / HEIC）。`lumen.spec` 的 `_REQUIRED_DECODERS` 会检查五个包
+  （`pylibjpeg` / `libjpeg` / `openjpeg` / `rawpy` / `pillow_heif`），缺任一直接
+  `SystemExit`，防止 CI 悄悄产出不支持 RAW/HEIC 的残缺包。两者在 PyPI 上覆盖
+  win_amd64 / manylinux_2_28_x86_64 / macos_11_arm64 的 cp311–cp313 wheel。
 - 🔴 `collect_all("rawpy")` 会连 `rawpy.enhance` 一起收进来，它顶部 `import cv2`，
   PyInstaller 进而把**整个 OpenCV（实测 +134MB：cv2 112MB + libx265 22MB）**打进包。
   `lumen.spec` 里从 hiddenimports 剔除 `rawpy.enhance`，并把 `cv2` / `torch` 等

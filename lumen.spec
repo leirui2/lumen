@@ -54,11 +54,13 @@ hiddenimports = ["pydicom.uid", "pydicom.pixels"]
 hiddenimports += [m for m in collect_submodules("PIL") if "tkinter" not in m.lower()]
 hiddenimports += collect_submodules("pydicom")
 
-# DICOM 压缩语法解码器（pylibjpeg 系列）是运行时按插件动态加载的：
-# pylibjpeg 本身、libjpeg（JPEG Baseline/Lossless/JPEG-LS）与 openjpeg
-# （JPEG2000）都带编译好的 .pyd/.so，必须连二进制与子模块一起收进来，
-# 否则装完 exe 的用户打开 J2K CT 仍然报"缺解码器"（P0-1）。
-# rawpy / pillow-heif / pillow-avif 如果构建环境里装了也一并收。
+# 解码器（核心依赖，必须全部入包）：
+# - pylibjpeg 系列是运行时按插件动态加载的：pylibjpeg 本身、libjpeg
+#   （JPEG Baseline/Lossless/JPEG-LS）与 openjpeg（JPEG2000）都带编译好的
+#   .pyd/.so，必须连二进制与子模块一起收进来，否则装完 exe 的用户打开 J2K CT
+#   仍然报"缺解码器"。
+# - rawpy（相机 RAW 像素解码）与 pillow_heif（HEIC/HEIF）同样是主依赖，
+#   缺失直接让打包失败，避免悄悄产出"不支持 RAW/HEIC"的残缺安装包。
 def _collect_decoder(pkg):
     try:
         import importlib.util
@@ -77,7 +79,14 @@ def _collect_decoder(pkg):
         return [], [], []
 
 binaries = []
-for _pkg in ("pylibjpeg", "libjpeg", "openjpeg", "rawpy", "pillow_heif"):
+_REQUIRED_DECODERS = ("pylibjpeg", "libjpeg", "openjpeg", "rawpy", "pillow_heif")
+import importlib.util as _ilu
+_missing = [p for p in _REQUIRED_DECODERS if _ilu.find_spec(p) is None]
+if _missing:
+    raise SystemExit(
+        "[lumen.spec] 缺少必需的解码器依赖: " + ", ".join(_missing)
+        + "\n请先执行: python -m pip install -e .")
+for _pkg in _REQUIRED_DECODERS:
     _d, _b, _h = _collect_decoder(_pkg)
     datas += _d
     binaries += _b

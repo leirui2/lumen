@@ -277,7 +277,7 @@ $env:LUMEN_BUILD_MODE="onedir"
 python -m PyInstaller lumen.spec --noconfirm --clean --distpath dist
 ```
 
-实测体积（Windows）：v0.1.x 便携单文件 64.1 MB、目录版 153.6 MB；**v0.2.0** 内置 pylibjpeg 三包（本机另带可选 rawpy / pillow-heif）后目录版 199 MB、**安装包 52.5 MB**（lzma2/max，编译 60 秒）。CI 构建只装核心依赖（不含 rawpy / pillow-heif），产物更小。
+实测体积（Windows）：v0.1.x 便携单文件 64.1 MB、目录版 153.6 MB；**v0.2.0** 内置 pylibjpeg 三包 + rawpy + pillow-heif 后目录版 199 MB、**安装包 52.5 MB**（lzma2/max，编译 60 秒）。CI 与本地产物依赖一致（`lumen.spec` 缺任一解码器会直接让打包失败）。
 
 ---
 
@@ -544,9 +544,9 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 
 | 类别 | 格式 | 说明 |
 |---|---|---|
-| 位图 | JPEG PNG BMP GIF WebP TIFF ICO TGA PPM/PGM PSD SVG | HEIC / AVIF / JXL 需装可选依赖 |
+| 位图 | JPEG PNG BMP GIF WebP TIFF ICO TGA PPM/PGM PSD SVG | **HEIC/HEIF 内置**（pillow-heif）；AVIF 需装可选 `pillow-avif-plugin`；JXL 需对应 Pillow 插件 |
 | DICOM | `.dcm` `.dicom` `.ima` 单帧 + 多帧增强型 | **内置** pylibjpeg 解码：未压缩 / JPEG Baseline & Lossless / JPEG-LS / JPEG2000 / RLE，压缩多帧按帧解码 |
-| 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；像素解码需 `rawpy`（支持选择 demosaic 算法与半尺寸） |
+| 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；**内置 rawpy 像素解码**（可选 demosaic 算法与半尺寸） |
 | 无头 RAW | `.raw` `.bin16` `.gray16` | 靠同名 sidecar JSON 描述 |
 
 ### DICOM 窗宽窗位的自动校正
@@ -760,13 +760,15 @@ python run.py                  # 或 python -m lumen
 python run.py samples\dcm\ct_series_60.dcm
 ```
 
-DICOM 压缩解码器（`pylibjpeg` / `pylibjpeg-libjpeg` / `pylibjpeg-openjpeg`）已是**核心依赖**，安装即内置，打包版随 exe 分发，用户无需 pip。
+核心依赖已内置全部解码器，安装即生效，打包版随 exe 分发（CI 与本地产物一致），用户无需 pip：
+
+- `pylibjpeg` / `pylibjpeg-libjpeg` / `pylibjpeg-openjpeg`：压缩 DICOM（JPEG Baseline & Lossless / JPEG-LS / JPEG2000 / RLE）
+- `rawpy`：相机 RAW 像素解码
+- `pillow-heif`：HEIC / HEIF
 
 可选依赖（按需装，装了自动生效，不用改代码）：
 
 ```powershell
-python -m pip install rawpy                      # 相机 RAW 像素解码
-python -m pip install pillow-heif                # HEIC/HEIF
 python -m pip install pillow-avif-plugin         # AVIF
 ```
 

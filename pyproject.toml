@@ -21,11 +21,13 @@ dependencies = [
     "pylibjpeg>=2.0",
     "pylibjpeg-libjpeg>=2.0",
     "pylibjpeg-openjpeg>=2.0",
+    # 相机 RAW 与 HEIC/HEIF：属于"替换系统看图软件"的核心格式，
+    # 与 pylibjpeg 一样随 exe 内置，CI 与本地安装包都包含。
+    "rawpy>=0.19",
+    "pillow-heif>=0.18",
 ]
 
 [project.optional-dependencies]
-raw = ["rawpy>=0.19"]
-heif = ["pillow-heif>=0.18"]
 avif = ["pillow-avif-plugin>=1.3"]
 dev = ["pytest>=8", "psutil>=5.9"]
 
