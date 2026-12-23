@@ -50,11 +50,17 @@ def is_supported(path: str | Path) -> bool:
 
 
 def open_source(path: str | Path, *, force: str | None = None,
-                use_cache: bool = True) -> ImageSource:
+                use_cache: bool = True,
+                raw_override: dict | None = None) -> ImageSource:
     """按扩展名 + 嗅探派发。``force`` 可强制 "dicom"/"raster"/"raw"/"bareraw"。
+
+    ``raw_override``：裸 RAW（bareraw）显式参数——来自「RAW 参数」对话框，
+    仅本次打开生效；传了它就不再看 sidecar / 自动推断。
 
     ``use_cache``：命中磁盘元数据缓存时跳过解析，把 22ms/张 降到 ~1ms。
     只对**元数据**生效——像素永远实时读，缓存旧像素会显示错内容。
+    裸 RAW 除外：它的元数据取决于 sidecar / override，而缓存键只有 RAW
+    自身的 mtime+size，sidecar 变了感知不到，所以始终绕过缓存。
     """
     p = Path(path)
     if not p.is_file():
@@ -74,6 +80,7 @@ def open_source(path: str | Path, *, force: str | None = None,
             kind = "raster"
 
     # ---- 元数据缓存 ----
+    use_cache = bool(use_cache) and kind != "bareraw"
     cached = None
     if use_cache:
         try:
@@ -82,7 +89,7 @@ def open_source(path: str | Path, *, force: str | None = None,
         except Exception:
             cached = None
 
-    src = _make_source(p, kind)
+    src = _make_source(p, kind, raw_override=raw_override)
 
     if cached is not None:
         # 用缓存替换构造函数里解析出的 meta
@@ -98,7 +105,8 @@ def open_source(path: str | Path, *, force: str | None = None,
     return src
 
 
-def _make_source(p: Path, kind: str) -> ImageSource:
+def _make_source(p: Path, kind: str,
+                 raw_override: dict | None = None) -> ImageSource:
     if kind == "dicom":
         from .dicom import DicomSource
         return DicomSource(p)
@@ -107,7 +115,7 @@ def _make_source(p: Path, kind: str) -> ImageSource:
         return CameraRawSource(p)
     if kind == "bareraw":
         from .bareraw import BareRawSource
-        return BareRawSource(p)
+        return BareRawSource(p, override=raw_override)
 
     from .raster import RasterSource
     return RasterSource(p)

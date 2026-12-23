@@ -17,12 +17,13 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
 
 from ..config import (add_recent_folder, clear_recent_folders,
                       recent_folders, settings)
+from ..core.bareraw import RawGeometryRequired
 from ..core.colormap import COLORMAP_LABELS
 from ..core.convert import has_transparency, to_qimage
 from ..core.errors import (DecoderUnavailable, LumenError, friendly_error)
 from ..core.frames import FrameWindow, PlaybackState, prefetch_order
 from ..core.measure import compute_measurement
-from ..core.registry import ALL_EXT, open_source
+from ..core.registry import ALL_EXT, BARE_RAW_EXT, open_source
 from ..core.source import ImageSource
 from .file_panel import FilePanel
 from .image_view import ImageView
@@ -973,12 +974,31 @@ class MainWindow(QMainWindow):
     def _render_current(self, target_w):
         return self._source.render(self._frame, target_w, **self._render_opts())
 
-    def _load_file(self, path: Path) -> None:
+    def _load_file(self, path: Path, raw_override: dict | None = None) -> None:
         if self._loading:
             return
         self._loading = True
+        # 裸 RAW（.raw/.bin16/.gray16）：每次打开都先弹参数框，展示
+        # 「之前的描述文件」或「自动推断」的参数，由用户二次确认或修改。
+        # 确认后的 cfg 作为本次 override 传下去 —— 显示用的就是对话框里那组值。
+        if raw_override is None and path.suffix.lower() in BARE_RAW_EXT:
+            cfg = self._ask_raw_geometry(path)
+            if cfg is None:
+                self._show_error(
+                    path,
+                    "未确认参数，文件没有打开。\n\n"
+                    "这个 .raw 没有文件头，需要确认宽×高；对话框里会显示"
+                    "自动推断或描述文件里的参数，也可以修改后点「保存参数到 .raw.json」。\n"
+                    "重新打开该文件会再次弹出。",
+                    kind="RAW 参数未确认")
+                self._loading = False
+                return
+            raw_override = cfg
+
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         t0 = time.perf_counter()
+        retry = False
+        retry_override: dict | None = None
         try:
             self._stop_playback()
             self._close_source()
@@ -989,7 +1009,7 @@ class MainWindow(QMainWindow):
             self._win_state = None
             self._last_measure = None
             self._play_state = None
-            src = open_source(path)
+            src = open_source(path, raw_override=raw_override)
             self._source = src
             self._meta = src.meta
             self._frame = 0
@@ -1004,6 +1024,19 @@ class MainWindow(QMainWindow):
             self._update_play_ui()
             self._update_status()
             self._start_prefetch()
+        except RawGeometryRequired as exc:
+            # 兜底：扩展名不在 BARE_RAW_EXT、但解码器判定为裸 RAW 的情形
+            QApplication.restoreOverrideCursor()
+            cfg = self._ask_raw_geometry(path, exc.suggested)
+            if cfg is None:
+                self._show_error(
+                    path,
+                    "未确认参数，文件没有打开。\n\n"
+                    "这个文件是无头 RAW，必须给出宽×高才能显示；重新打开会再次询问。",
+                    kind="RAW 参数未确认")
+            else:
+                retry = True
+                retry_override = cfg
         except DecoderUnavailable as exc:
             self._show_error(path, str(exc), kind="缺依赖")
         except LumenError as exc:
@@ -1011,8 +1044,26 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # 兜底：任何解码异常都不许炸窗口
             self._show_error(path, friendly_error(exc))
         finally:
-            QApplication.restoreOverrideCursor()
+            while QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
             self._loading = False
+        if retry:
+            self._load_file(path, raw_override=retry_override)
+
+    def _ask_raw_geometry(self, path: Path,
+                          suggested: dict | None = None) -> dict | None:
+        """弹「RAW 参数」框：展示来源（描述文件/推断）、可修改与保存 sidecar。
+
+        用户点「确认打开」返回 (width/height/... cfg)；取消/关闭返回 None。
+        """
+        from .raw_dialog import RawGeometryDialog
+        dlg = RawGeometryDialog(path, suggested, self)
+        try:
+            if dlg.exec() != RawGeometryDialog.DialogCode.Accepted:
+                return None
+            return dlg.values()
+        finally:
+            dlg.deleteLater()
 
     def _apply_array(self, arr, keep_fit: bool = True) -> None:
         self._display_arr = arr
@@ -1748,6 +1799,17 @@ class MainWindow(QMainWindow):
             return
         self._close_source()
         self._save_geometry()
+        # 后台静默更新检查可能还在跑：先请求退出并短等一下，
+        # 避免窗口销毁时 QThread 仍在运行。
+        th = getattr(self, "_update_thread", None)
+        if th is not None:
+            try:
+                th.quit()
+                th.wait(1500)
+            except Exception:
+                pass
+            self._update_thread = None
+            self._update_worker = None
         # 真正退出时释放单实例通道（只由首领窗口负责）
         if self._is_primary:
             self._close_child_windows()
@@ -1819,12 +1881,6 @@ class MainWindow(QMainWindow):
         from ..core import updater
         from .. import __version__
 
-        try:
-            from ..config import settings
-            skipped = settings().get("skipped_version", "")
-        except Exception:
-            skipped = ""
-
         class _W(QObject):
             done = Signal(object, object)
 
@@ -1840,35 +1896,57 @@ class MainWindow(QMainWindow):
         worker = _W()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-
-        def on_done(rel, err):
-            thread.quit()
-            thread.wait(2000)
-            if err is not None or rel is None:
-                return
-            if skipped and skipped == rel.version:
-                return
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Information)
-            box.setWindowTitle("有新版本")
-            box.setText(f"Lumen 发现新版本 <b>{rel.version}</b>。")
-            box.setInformativeText("现在就查看更新内容并下载吗？")
-            btn_now = box.addButton("立即查看", QMessageBox.ButtonRole.AcceptRole)
-            btn_skip = box.addButton("跳过这个版本", QMessageBox.ButtonRole.ActionRole)
-            box.addButton("以后再说", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            if box.clickedButton() is btn_now:
-                self._check_update()
-            elif box.clickedButton() is btn_skip:
-                try:
-                    from ..config import settings
-                    s = settings()
-                    s.set("skipped_version", rel.version)
-                    s.save()
-                except Exception:
-                    pass
-
-        worker.done.connect(on_done)
+        # 必须连到 self 的方法（QObject 槽），AutoConnection 才会排队回主线程。
+        # 踩过的坑：原来连的是普通闭包 on_done —— PySide6 对非 QObject 接收者
+        # 按直连处理，on_done 实际在 worker 线程里执行，QMessageBox.exec() 在
+        # 非 GUI 线程弹模态框；若此时正开着「打开文件夹」下拉菜单，主窗口被
+        # 模态机制禁用后没人恢复（WS_DISABLED、无可见弹窗、点什么都只响系统
+        # 提示音），只能杀进程。
+        worker.done.connect(self._on_silent_check_done)
         self._update_thread = thread
         self._update_worker = worker
         thread.start()
+
+    def _on_silent_check_done(self, rel, err) -> None:
+        """静默更新检查的回调（主线程）。"""
+        thread = getattr(self, "_update_thread", None)
+        if thread is not None:
+            thread.quit()
+            thread.wait(2000)
+            self._update_thread = None
+            self._update_worker = None
+        if err is not None or rel is None:
+            return
+        try:
+            skipped = settings().get("skipped_version", "")
+        except Exception:
+            skipped = ""
+        if skipped and skipped == rel.version:
+            return
+        if not self.isVisible() or getattr(self, "_quitting", False):
+            return
+        # 下拉菜单 / 模态对话框还开着时不弹模态框：会和菜单的弹窗 grab 打架，
+        # 把主窗口锁死在禁用状态。等关掉再试。
+        if (QApplication.activePopupWidget() is not None
+                or QApplication.activeModalWidget() is not None):
+            QTimer.singleShot(
+                600, lambda r=rel: self._on_silent_check_done(r, None))
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle("有新版本")
+        box.setText(f"Lumen 发现新版本 <b>{rel.version}</b>。")
+        box.setInformativeText("现在就查看更新内容并下载吗？")
+        btn_now = box.addButton("立即查看", QMessageBox.ButtonRole.AcceptRole)
+        btn_skip = box.addButton("跳过这个版本", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("以后再说", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_now:
+            self._check_update()
+        elif box.clickedButton() is btn_skip:
+            try:
+                s = settings()
+                s.set("skipped_version", rel.version)
+                s.save()
+            except Exception:
+                pass

@@ -253,6 +253,25 @@ def put_thumb(path: Path, size: int, width: int, height: int,
             pass
 
 
+def drop_file(path: Path) -> None:
+    """清掉某个文件的元数据与缩略图缓存。
+
+    裸 RAW 的 sidecar（.raw.json）被写/改时，RAW 自身的 mtime+size 没变，
+    _stat_key 无法感知 —— 由 write_sidecar 调用这里主动失效。
+    """
+    conn = _connect()
+    if conn is None:
+        return
+    key = str(path)
+    with _lock:
+        try:
+            conn.execute("DELETE FROM meta_cache WHERE path=?", (key,))
+            conn.execute("DELETE FROM thumb_cache WHERE path=?", (key,))
+            conn.commit()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------- 维护 ----
 def prune(max_rows: int = MAX_ROWS) -> None:
     """超过上限时按创建时间清掉最老的一半，避免缓存无限膨胀。"""

@@ -1,6 +1,6 @@
 # Lumen 开发计划
 
-> 更新：2026-12-17 · 当前版本 **v0.2.0**（下一 CI 构建 0.2.0.N）· 测试 **387 通过** · 代码约 11,550 行 Python
+> 更新：2026-12-23 · 当前版本 **v0.2.2**（裸 RAW 自动推断 + 参数确认框）· 测试 **403 通过** · 代码约 11,550 行 Python
 > **P0 / P1 已于 2026-12-16 全部完成**（详见 §4.1），下一阶段从 P2 开始。
 
 ---
@@ -20,7 +20,7 @@
 |---|---|
 | 大图不炸内存 | 27Mpx 图适应显示增量 ≤ 20MB；1 亿像素有明确上限保护 |
 | 打开快 | 20 张 3072² 目录二次打开 ≤ 100ms；单张切换 ≤ 80ms |
-| 格式覆盖 | DICOM（未压缩 + 常见压缩语法）、相机 RAW、RAW 裸数据、JPEG/PNG/TIFF/WebP/BMP/GIF/SVG |
+| 格式覆盖 | DICOM（未压缩 + 常见压缩语法）、相机 RAW、RAW 裸数据（sidecar / 自动推断 / 对话框参数）、JPEG/PNG/TIFF/WebP/BMP/GIF/SVG |
 | 数据不失真 | 16bit 导出逐像素无损；16bit 全程不转 float32 |
 | 交付可用 | 免安装单 exe + 安装包，双击即用，无需装 Python |
 
@@ -92,6 +92,8 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 | v0.1.0.19 | 六项优化 | 大图保护、SQLite 缓存（10.5×）、ICC、右键调窗、多文件拖拽、FilePanel 接口 |
 | **v0.1.0.20** | 单实例 | QLocalServer 守卫；再点图标唤醒已有窗口，不再开第二个进程 |
 | **v0.2.0** | P0 + P1 交付 | 压缩 DICOM 内置解码、多帧播放预读、异常兜底、27Mpx 内存护栏、测量工具、VOI LUT/伪彩、RAW 解码选项、直方图面板 |
+| **v0.2.1** | 更新弹窗卡死修复 | 静默更新回调改排队回主线程（原为 worker 线程直连）；菜单/模态框打开时延后弹窗；关闭窗口时收更新线程 |
+| **v0.2.2** | 裸 RAW 兼容 | 已知规格自动推断（前缀/字节数）、每次打开弹「RAW 参数」框显示来源并可确认/修改、按钮保存 `.raw.json`、16bit 灰度稳健窗（剔除 0 遮罩/20000 占位码） |
 
 ---
 
@@ -179,8 +181,8 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 
 ### 发版检查清单
 
-1. `python tools/syntax_check.py` — 47 个文件语法闸门
-2. `python -m pytest tests\ -q` — 387 用例
+1. `python tools/syntax_check.py` — 48 个文件语法闸门
+2. `python -m pytest tests\ -q` — 403 用例
 3. `python tools/gui_probe.py --all` — 15 个样本截图目检，确认 13 OK + 2 预期 ERR（含 2 个 J2K 压缩 DICOM 与 1 张 27Mpx 大图）
 4. 本地 `python -m PyInstaller lumen.spec` 打一次包，跑 `Lumen.exe --version` 核对版本
 5. `git tag v0.1.0.N && git push origin main --tags`（本机只能 SSH）

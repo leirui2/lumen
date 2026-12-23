@@ -870,7 +870,46 @@ winerror 39/112；被占用 winerror 32/33；无权限 5/13）→ 用 `_FatalUpd
 
 ---
 
-## 10. 改动前自查清单
+## 10. 裸 RAW 兼容（2026-12-23）
+
+### 10.1 🔴 「缺尺寸」不是「缺依赖」：sidecar 不能是唯一入口
+
+现场 `3.raw`（4,680,000 B = 1300×1800×uint16 小端单通道无头）打开后整页红字「缺依赖」，
+实际是 `BareRawSource` 找不到 `.raw.json` 就抛 `DecoderUnavailable`。ImageJ 的做法是问人要
+width/height。现在的优先级：sidecar → 显式 override → 自动推断（`PREFIX_SPECS` 前缀 /
+`BYTE_SPECS` 字节数，**只认「推算字节数 == 文件大小」**，候选表里只放已核对的规格）→
+`RawGeometryRequired`（带 `suggested` 预填）给 UI 弹「RAW 参数」框。
+字节数反推不唯一（4,680,000 可拆多种宽高）—— 候选表之外绝不猜，猜错就是斜纹/撕裂。
+
+### 10.2 🔴 裸 RAW 不能套 auto_normalize：0 黑边把有效区压成二十来个灰阶
+
+实测 3.raw：有效像元 96.64%，P0.5~P99.5 = 10198~11482，黑边 0 占 3.36%。全图 min/max 映射后
+有效区只落在 8bit 的 195~215（PE 样本更惨：88.6~93.9，约 5 级）。修法：`robust_display()`
+剔除 `0` 与占位码 `20000`，只在有效像元内取 P0.5~P99.5，有效区外压黑（改后 3.raw 有效区
+8bit 跨度 → 50~243）。锁定测试：`test_robust_display_fixes_washed_out_mask`，断言"稳健窗跨度 > 180 且旧
+auto_normalize 跨度 < 30"，防止以后有人改回全图 min/max。
+
+### 10.3 🔴 裸 RAW 不走 meta 缓存：缓存键里没有 sidecar
+
+`cache._stat_key` = 路径 + RAW 自身 mtime + size。改 `.raw.json` 或换 override 时 RAW 没变，
+旧 meta 会被命中 → 仍是旧宽高。`registry.open_source` 对 `kind == "bareraw"` 始终绕过缓存；
+`write_sidecar()` 另外调 `cache.drop_file()` 清缩略图缓存（缩略图键同样只有 RAW 自身 stat）。
+锁定测试：`test_override_applies_and_bypasses_meta_cache`、`test_bare_raw_skips_meta_cache`。
+
+### 10.4 ⚪ 校验严格等号；每次打开先确认，保存参数用独立按钮
+
+`validate_geometry` 只有 `偏移 + 宽×高×通道×字节 == 文件大小` 才允许「确认打开」；尾部多出也
+拒绝（最典型的错误就是宽填错一点，显示会斜纹/切边）。**每次打开裸 RAW 都先弹框**（不再按
+推断悄悄直接开）：预填优先级 描述文件 `load_sidecar` > `infer_geometry` > 候选 > 默认，
+顶部标注「参数来源：描述文件 3.raw.json / 自动推断（…）」。手动修改后点「保存参数到
+3.raw.json」按钮即 `write_sidecar` 物理写盘（校验通过才可点）；「确认打开」本身不写盘。
+主窗口 `_load_file` 把对话框确认的值当 `raw_override` 传下去，保证显示与对话框完全一致
+（不依赖磁盘上可能被改过的 sidecar）。`bit_depth` 填 16：现有 `read()` 对 `bits<16` 且
+`max<2^bits` 会左移对齐，填 14 会把 10198 这类值再 ×4（相对比例不变但窗值与直觉不符）。
+
+---
+
+## 11. 改动前自查清单
 
 提交前过一遍，能挡掉大部分低级事故：
 
@@ -882,5 +921,5 @@ winerror 39/112；被占用 winerror 32/33；无权限 5/13）→ 用 `_FatalUpd
 - [ ] 异常路径：文件不存在 / 损坏 / 被占用 / 缺依赖，四种情况是否都给了可读提示且不崩窗口？
 - [ ] 改了 `_version.py` 的语义吗？CI 注入还成立吗？
 - [ ] 新增依赖：`pyproject.toml`、`lumen.spec` 的 `hiddenimports`、安装包体积三处都要同步。
-- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 47 文件 / 387 通过）。
+- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 48 文件 / 403 通过）。
 - [ ] 这次踩的坑补进本文档了吗？

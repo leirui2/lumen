@@ -547,24 +547,31 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 | 位图 | JPEG PNG BMP GIF WebP TIFF ICO TGA PPM/PGM PSD SVG | **HEIC/HEIF 内置**（pillow-heif）；AVIF 需装可选 `pillow-avif-plugin`；JXL 需对应 Pillow 插件 |
 | DICOM | `.dcm` `.dicom` `.ima` 单帧 + 多帧增强型 | **内置** pylibjpeg 解码：未压缩 / JPEG Baseline & Lossless / JPEG-LS / JPEG2000 / RLE，压缩多帧按帧解码 |
 | 相机 RAW | CR2 CR3 NEF ARW RAF ORF RW2 PEF DNG SRW 3FR IIQ X3F 等 24 种 | 头解析零依赖；**内置 rawpy 像素解码**（可选 demosaic 算法与半尺寸） |
-| 无头 RAW | `.raw` `.bin16` `.gray16` | 靠同名 sidecar JSON 描述 |
+| 无头 RAW | `.raw` `.bin16` `.gray16` | 每次打开弹「RAW 参数」框：显示描述文件或自动推断（前缀 PE/PP/PF、字节数表）的参数，可确认/修改；可一键保存 `.raw.json` |
 
-### DICOM 窗宽窗位的自动校正
+### 裸 RAW 的打开流程（仿 ImageJ 的 Import → Raw）
 
-工业 DR 图经常带着**错误的窗宽窗位标签**。实测一张 3072² 背光板图：标签写 `WC=33497 WW=60043`，而像素的 p1–p99 只落在 `4251–11442`（跨度 7191）。数据全在窗内，映射后却只占用 256 级里的十几级，打开就是一片黑。
+`.raw` 没有文件头，宽高必须来自外部描述。**每次打开裸 RAW 都会先弹「RAW 参数」框**，
+顶部用蓝字标明这组参数的来源，由用户二次确认或修改：
 
-`_try_tag_window()` 会校验标签值再决定用不用：
+1. **描述文件**（最高优先）：同名 `<文件名>.raw.json`（或 `.json`）—— 上次点「保存参数」
+   留下的配置；有就按它预填，来源显示「描述文件 xxx.raw.json」。
+2. **自动推断**：文件名前缀 `PE/PP/PF`（1000×1500 / 1200×1650 / 1300×1800）或已知规格
+   字节数（3,000,000 / 3,960,000 / 4,680,000）—— 只有「推算字节数 == 文件实际大小」才算命中，
+   来源显示「自动推断（文件大小…）」或「自动推断（文件名前缀 PE）」。
+3. **无候选**：预填 1000×1500 并提示「未识别到已知规格，请按厂家参数填写」。
 
-- 落进窗的像素要 ≥ 90%
-- 数据的有效跨度（p99−p1）至少占窗宽的 **50%**（判据叫"动态范围利用率"）
+对话框里可改宽 / 高 / 位深 / 通道 / 字节序 / 文件头偏移，实时校验
+`偏移 + 宽×高×通道×字节 == 文件大小`，不吻合（不足或多出）时「确认打开」与「保存」都不可点。
 
-任一条不满足就回退到按 1%/99% 百分位自动定窗。上面那张图自动窗后灰度标准差从 **7.0 → 58.0**，256 级灰阶全部用上。
+- **确认打开**：按当前参数打开（仅本次生效，不往磁盘写文件）。
+- **保存参数到 `<文件名>.json`**：手动修改后点一下即物理写盘（sidecar）；之后再打开同一文件，
+  参数来源就是「描述文件」。元数据 / 缩略图缓存同步失效。
 
-医学影像的窗通常合理，因此不是一律丢弃标签，而是逐文件校验。
+显示时高位深灰度会先剔除 0（四角遮罩 / 无效区）与 20000 占位码，再在有效像元内取
+P0.5~P99.5 做映射 —— 不用全图 min/max，否则 0 黑边会把有效区压进 8bit 的二十来个灰阶（发白）。
 
-### 无头 RAW 的 sidecar
-
-没有自描述头，无法猜。在同一目录放 `<文件名>.raw.json`：
+#### sidecar 模板
 
 ```json
 {
@@ -580,7 +587,20 @@ $env:LUMEN_NO_UPDATE_CHECK = "1"    # 本次运行不检查
 }
 ```
 
-除 `width` / `height` 外都可省。缺 sidecar 时程序会把上面这段模板直接显示在窗口里，照着填即可。
+除 `width` / `height` 外都可省。`bit_depth` 填数据容器位宽（工厂 16bit 容器就填 16，不要填 14）。
+
+### DICOM 窗宽窗位的自动校正
+
+工业 DR 图经常带着**错误的窗宽窗位标签**。实测一张 3072² 背光板图：标签写 `WC=33497 WW=60043`，而像素的 p1–p99 只落在 `4251–11442`（跨度 7191）。数据全在窗内，映射后却只占用 256 级里的十几级，打开就是一片黑。
+
+`_try_tag_window()` 会校验标签值再决定用不用：
+
+- 落进窗的像素要 ≥ 90%
+- 数据的有效跨度（p99−p1）至少占窗宽的 **50%**（判据叫"动态范围利用率"）
+
+任一条不满足就回退到按 1%/99% 百分位自动定窗。上面那张图自动窗后灰度标准差从 **7.0 → 58.0**，256 级灰阶全部用上。
+
+医学影像的窗通常合理，因此不是一律丢弃标签，而是逐文件校验。
 
 ---
 
@@ -791,7 +811,7 @@ E:\JAVA\workspace\Lumen\
 │  │  ├─ raster.py       # 位图（Pillow + 可选 heif/avif + SVG）
 │  │  ├─ dicom.py        # DICOM：帧寻址 + 压缩帧按帧解码 + WW/WC + MONOCHROME1 + VOI LUT
 │  │  ├─ raw.py          # 相机 RAW：TIFF IFD 解析 + rawpy（demosaic/half_size 选项）
-│  │  ├─ bareraw.py      # 无头 RAW：sidecar 驱动
+│  │  ├─ bareraw.py      # 无头 RAW：sidecar / 自动推断 / 对话框参数 / 稳健窗
 │  │  ├─ colormap.py     # 伪彩色表 + DICOM VOILUTSequence 解析/应用
 │  │  ├─ measure.py      # 长度/角度/矩形 ROI 统计（PixelSpacing/rescale 换算）
 │  │  ├─ histogram.py    # 256 级灰度直方图计数（抽样 ≤100 万像素）
@@ -835,7 +855,7 @@ E:\JAVA\workspace\Lumen\
 ```powershell
 python tools\make_samples.py            # 生成 15 个图像样本（含 2 个 J2K 压缩 DICOM、1 张 27Mpx 大图、2 个故意损坏的）
 python tools\syntax_check.py            # 语法闸门（用 compile()，见下）
-python -m pytest tests\ -q              # 387 passed
+python -m pytest tests\ -q              # 400 passed
 python tools\gui_probe.py --all         # 逐文件加载 + 截图到 build\shots\（13/15 OK，2 个损坏属预期）
 python tools\mem_guard_probe.py jpeg_27mpx
 python tools\mem_guard_probe.py jpeg_27mpx_gui
