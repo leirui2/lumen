@@ -1,6 +1,6 @@
 # Lumen 开发计划
 
-> 更新：2026-12-23 · 当前版本 **v0.2.2**（裸 RAW 自动推断 + 参数确认框）· 测试 **403 通过** · 代码约 11,550 行 Python
+> 更新：2026-12-25 · 当前版本 **v0.2.3**（修复裸 RAW 导出 8bit PNG 发白）· 测试 **406 通过** · 代码约 11,550 行 Python
 > **P0 / P1 已于 2026-12-16 全部完成**（详见 §4.1），下一阶段从 P2 开始。
 
 ---
@@ -94,6 +94,7 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 | **v0.2.0** | P0 + P1 交付 | 压缩 DICOM 内置解码、多帧播放预读、异常兜底、27Mpx 内存护栏、测量工具、VOI LUT/伪彩、RAW 解码选项、直方图面板 |
 | **v0.2.1** | 更新弹窗卡死修复 | 静默更新回调改排队回主线程（原为 worker 线程直连）；菜单/模态框打开时延后弹窗；关闭窗口时收更新线程 |
 | **v0.2.2** | 裸 RAW 兼容 | 已知规格自动推断（前缀/字节数）、每次打开弹「RAW 参数」框显示来源并可确认/修改、按钮保存 `.raw.json`、16bit 灰度稳健窗（剔除 0 遮罩/20000 占位码） |
+| **v0.2.3** | 导出 8bit 发白修复 | 非 DICOM 的 8bit 导出改走 `src.render()`（与屏显同一稳健窗）；导出透传 `raw_overrides`，未保存 `.raw.json` 时沿用对话框确认参数 |
 
 ---
 
@@ -182,7 +183,7 @@ DICOM 200 帧更极端：全量 `pixel_array` **+100MB/19.6ms**，按帧 seek **
 ### 发版检查清单
 
 1. `python tools/syntax_check.py` — 48 个文件语法闸门
-2. `python -m pytest tests\ -q` — 403 用例
+2. `python -m pytest tests\ -q` — 406 用例
 3. `python tools/gui_probe.py --all` — 15 个样本截图目检，确认 13 OK + 2 预期 ERR（含 2 个 J2K 压缩 DICOM 与 1 张 27Mpx 大图）
 4. 本地 `python -m PyInstaller lumen.spec` 打一次包，跑 `Lumen.exe --version` 核对版本
 5. `git tag v0.1.0.N && git push origin main --tags`（本机只能 SSH）

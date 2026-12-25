@@ -6,7 +6,7 @@
 VERSION / BUILD_NUMBER，所以**不要手改这两个值的语义**。
 """
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 BUILD_NUMBER = 0   # CI 注入的构建序号；0 表示本地/正式版
 
 

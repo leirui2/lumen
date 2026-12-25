@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
 
 from ..config import (add_recent_folder, clear_recent_folders,
                       recent_folders, settings)
-from ..core.bareraw import RawGeometryRequired
+from ..core.bareraw import BareRawSource, RawGeometryRequired
 from ..core.colormap import COLORMAP_LABELS
 from ..core.convert import has_transparency, to_qimage
 from ..core.errors import (DecoderUnavailable, LumenError, friendly_error)
@@ -89,6 +89,7 @@ class MainWindow(QMainWindow):
             self._app_icon = None
 
         self._source: ImageSource | None = None
+        self._raw_override: dict | None = None   # 当前裸 RAW 在对话框确认的参数
         self._meta = None
         self._decoded_w = 0
         self._frame = 0
@@ -1011,6 +1012,7 @@ class MainWindow(QMainWindow):
             self._play_state = None
             src = open_source(path, raw_override=raw_override)
             self._source = src
+            self._raw_override = dict(raw_override) if raw_override else None
             self._meta = src.meta
             self._frame = 0
             arr = self._render_current(self._target_width())
@@ -1124,6 +1126,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._source = None
+        self._raw_override = None
 
     # ================= 视图动作 ========================================
     def _fit(self) -> None:
@@ -1390,7 +1393,13 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "批量导出", "这个文件夹里没有可识别的文件。")
                 return
 
-        dlg = ExportDialog(files, self)
+        # 当前打开的是裸 RAW 且参数是对话框里确认的：导出沿用同一组参数，
+        # 避免导出线程重新 open_source 时推断不到（失败）或按推断值导出错图。
+        raw_overrides: dict[str, dict] = {}
+        if (isinstance(self._source, BareRawSource) and self._raw_override
+                and self._meta is not None):
+            raw_overrides[str(self._meta.path)] = dict(self._raw_override)
+        dlg = ExportDialog(files, self, raw_overrides=raw_overrides or None)
         dlg.exec()
 
     # ================= 文件关联（设为默认看图程序）===================

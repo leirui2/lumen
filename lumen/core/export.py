@@ -213,13 +213,18 @@ def _source_to_array(
             out = _apply_cutout(out, opts)
         return out
 
-    arr = src.read(frame, target_w)
-    if arr.dtype != np.uint8:
+    # 8bit 导出与屏幕显示必须走同一套语义：统一调 src.render()。
+    # （曾经这里写的是 src.read() + auto_normalize()：BareRawSource 的稳健窗
+    #   被绕过，全图 min/max 被四角 0 遮罩拉低 → 导出的 PNG 发白、与屏显不一致。
+    #   RasterSource / CameraRawSource 的 render() 本就是 read + auto_normalize，
+    #   行为不变。）
+    out = src.render(frame, target_w)
+    if out.dtype != np.uint8:
         from .convert import auto_normalize
-        arr = auto_normalize(arr)
+        out = auto_normalize(out)
     if opts.cutout:
-        arr = _apply_cutout(arr, opts)
-    return arr
+        out = _apply_cutout(out, opts)
+    return out
 
 
 def _apply_cutout(arr: np.ndarray, opts: ExportOptions) -> np.ndarray:
@@ -349,10 +354,11 @@ def _export_one(
     opts: ExportOptions,
     seq: int,
     is_cancelled: Callable[[], bool] | None = None,
+    raw_override: dict | None = None,
 ) -> list[ExportItemResult]:
     results: list[ExportItemResult] = []
     try:
-        src = open_source(src_path)
+        src = open_source(src_path, raw_override=raw_override)
     except LumenError as exc:
         # 打开就失败（坏文件、缺 sidecar、缺解码器）也要变成一条失败记录，
         # 不能让整个批次中断。
@@ -420,9 +426,16 @@ def export_files(
     *,
     progress: Callable[[int, int, ExportItemResult], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    raw_overrides: dict[str, dict] | None = None,
 ) -> ExportReport:
-    """批量导出。``paths`` 可以是若干文件，也可以传同一个目录下的文件列表。"""
+    """批量导出。``paths`` 可以是若干文件，也可以传同一个目录下的文件列表。
+
+    ``raw_overrides``：``{str(raw_path): cfg}`` —— 用户在「RAW 参数」框里确认
+    但未保存 .raw.json 的裸 RAW 参数，导出时沿用同一组宽高/位深，避免重新
+    打开时推断不到（失败）或按推断值导出错图。
+    """
     opts.validate()
+    overrides = {str(k): v for k, v in (raw_overrides or {}).items()}
     files = [Path(p) for p in paths]
     out_root = Path(out_dir)
     # 输出目录建不出来（磁盘满 / 无权限 / 同名是文件 / 路径非法）时
@@ -450,7 +463,8 @@ def export_files(
             if is_cancelled and is_cancelled():
                 report.cancelled = True
                 break
-            res = _export_one(f, root, out_root, opts, idx, is_cancelled)
+            res = _export_one(f, root, out_root, opts, idx, is_cancelled,
+                              raw_override=overrides.get(str(f)))
             report.items.extend(res)
             if progress:
                 _safe_progress(progress, idx + 1, total,
@@ -461,7 +475,8 @@ def export_files(
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
-            pool.submit(_export_one, f, root, out_root, opts, idx, is_cancelled): f
+            pool.submit(_export_one, f, root, out_root, opts, idx, is_cancelled,
+                        raw_override=overrides.get(str(f))): f
             for idx, f in enumerate(files)
         }
         for fut in as_completed(futures):

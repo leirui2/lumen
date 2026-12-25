@@ -326,6 +326,7 @@ def test_main_window_asks_and_opens_with_override(app_and_win, tmp_path):
     assert win._source is not None
     assert (win._meta.width, win._meta.height) == (20, 10)
     assert win._display_arr is not None and win._display_arr.shape == (10, 20)
+    assert win._raw_override == cfg            # 供导出沿用的那组参数
 
 
 def test_main_window_cancel_shows_explanation(app_and_win, tmp_path):
@@ -352,3 +353,85 @@ def test_main_window_non_raw_does_not_ask(app_and_win, tmp_path):
     win._load_file(p)
     assert win._source is not None
     assert (win._meta.width, win._meta.height) == (8, 6)
+    assert win._raw_override is None
+
+
+def test_main_window_export_passes_current_raw_override(app_and_win, tmp_path, monkeypatch):
+    win = app_and_win
+    p = _write_raw(tmp_path / "mystery.raw", 20, 10, value=10000)
+    cfg = {"width": 20, "height": 10, "bit_depth": 16, "channels": 1,
+           "byte_order": "little", "header_bytes": 0}
+    win._ask_raw_geometry = lambda path, suggested=None: dict(cfg)
+    win._load_file(p)
+    assert win._meta.path == p
+
+    captured = {}
+
+    class FakeDialog:
+        def __init__(self, files, parent=None, default_dir=None, raw_overrides=None):
+            captured["files"] = [Path(f) for f in files]
+            captured["raw_overrides"] = raw_overrides
+
+        def exec(self):
+            return 0
+
+    import lumen.ui.export_dialog as ed
+    monkeypatch.setattr(ed, "ExportDialog", FakeDialog)
+    win._export(scope="current")
+    assert captured["files"] == [p]
+    assert captured["raw_overrides"] == {str(p): cfg}
+
+
+# ---------------------------------------------------------------- 导出 ----
+def test_export_8bit_png_uses_display_robust_window(tmp_path):
+    from PIL import Image
+
+    from lumen.core.export import ExportOptions, export_files
+
+    rng = np.random.default_rng(11)
+    arr = (10500 + rng.integers(-300, 301, size=(300, 400))).astype(np.uint16)
+    arr[:10, :] = 0
+    arr[-10:, :] = 0
+    p = tmp_path / "raw_case.raw"
+    arr.tofile(p)
+    write_sidecar(p, {"width": 400, "height": 300, "bit_depth": 16,
+                      "channels": 1, "byte_order": "little", "header_bytes": 0})
+
+    rep = export_files([p], tmp_path / "out", ExportOptions(fmt="png", depth=8))
+    assert rep.ok_count == 1 and rep.fail_count == 0, rep.items
+    img = np.asarray(Image.open(rep.items[0].out))
+    assert img.dtype == np.uint8 and img.shape == (300, 400)
+    assert int(img[arr == 0].max()) == 0
+    valid = img > 0
+    span = np.percentile(img[valid], [1, 99])
+    assert span[1] - span[0] > 150, f"导出被拉白，与屏显不一致: {span}"
+    # 对照旧逻辑：read + auto_normalize 被 0 黑边拉低，跨度过小
+    old = auto_normalize(arr)
+    old_span = np.percentile(old[valid], [1, 99])
+    assert old_span[1] - old_span[0] < 40
+
+
+def test_export_uses_raw_override_without_sidecar(tmp_path):
+    from PIL import Image
+
+    from lumen.core.export import ExportOptions, export_files
+
+    rng = np.random.default_rng(5)
+    arr = (10000 + rng.integers(-200, 201, size=(30, 40))).astype(np.uint16)
+    p = tmp_path / "mystery.raw"
+    arr.tofile(p)                       # 2400 B，未知规格且无 sidecar
+    cfg = {"width": 40, "height": 30, "bit_depth": 16, "channels": 1,
+           "byte_order": "little", "header_bytes": 0}
+    out_dir = tmp_path / "out"
+
+    # 不传 override：无头 RAW 推断不到 → 记为失败，不猜
+    rep0 = export_files([p], out_dir, ExportOptions(fmt="png", depth=8))
+    assert rep0.ok_count == 0 and rep0.fail_count == 1
+
+    # 传 override（等价于对话框确认后未保存 json 直接导出）→ 成功且不发白
+    rep = export_files([p], out_dir, ExportOptions(fmt="png", depth=8),
+                       raw_overrides={str(p): cfg})
+    assert rep.ok_count == 1 and rep.fail_count == 0, rep.items
+    img = np.asarray(Image.open(rep.items[0].out))
+    span = np.percentile(img, [1, 99])
+    assert span[1] - span[0] > 150

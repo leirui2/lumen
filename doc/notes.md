@@ -907,6 +907,19 @@ auto_normalize 跨度 < 30"，防止以后有人改回全图 min/max。
 （不依赖磁盘上可能被改过的 sidecar）。`bit_depth` 填 16：现有 `read()` 对 `bits<16` 且
 `max<2^bits` 会左移对齐，填 14 会把 10198 这类值再 ×4（相对比例不变但窗值与直觉不符）。
 
+### 10.5 🔴 导出 8bit 必须走 `src.render()`，不能 `read() + auto_normalize()`
+
+现场：裸 RAW 屏幕显示正常（稳健窗），导出 PNG 却整体发白、条纹变淡。根因是
+`export._source_to_array` 的 8bit 分支只对 `DicomSource` 调了 `render()`，其余源走
+`src.read()` + `auto_normalize()` —— 重新掉进 0 黑边把有效区压成二十来个灰阶的老坑。
+修法：非 DICOM 的 8bit 导出统一 `src.render(frame, target_w)`（RasterSource /
+CameraRawSource 的 render 本就是 read+auto_normalize，行为不变；BareRawSource 走稳健窗）。
+另一个坑：导出线程重新 `open_source` 时不带对话框确认的 override —— 未知规格裸 RAW 会失败，
+已知规格会按推断值导出错图。现在 `export_files(..., raw_overrides={str(path): cfg})`
+透传到 `_export_one → open_source`，`main_window` 记住 `_raw_override` 并传给 `ExportDialog`。
+锁定测试：`test_export_8bit_png_uses_display_robust_window`、
+`test_export_uses_raw_override_without_sidecar`、`test_main_window_export_passes_current_raw_override`。
+
 ---
 
 ## 11. 改动前自查清单
@@ -921,5 +934,5 @@ auto_normalize 跨度 < 30"，防止以后有人改回全图 min/max。
 - [ ] 异常路径：文件不存在 / 损坏 / 被占用 / 缺依赖，四种情况是否都给了可读提示且不崩窗口？
 - [ ] 改了 `_version.py` 的语义吗？CI 注入还成立吗？
 - [ ] 新增依赖：`pyproject.toml`、`lumen.spec` 的 `hiddenimports`、安装包体积三处都要同步。
-- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 48 文件 / 403 通过）。
+- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 48 文件 / 406 通过）。
 - [ ] 这次踩的坑补进本文档了吗？

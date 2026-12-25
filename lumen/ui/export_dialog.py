@@ -24,11 +24,13 @@ class _Worker(QObject):
     progress = Signal(int, int, str, bool)     # done, total, text, ok
     finished = Signal(object)                  # ExportReport
 
-    def __init__(self, files: list[Path], out_dir: Path, opts: ExportOptions) -> None:
+    def __init__(self, files: list[Path], out_dir: Path, opts: ExportOptions,
+                 raw_overrides: dict[str, dict] | None = None) -> None:
         super().__init__()
         self._files = files
         self._out = out_dir
         self._opts = opts
+        self._raw_overrides = dict(raw_overrides or {})
         self._cancel = False
 
     def cancel(self) -> None:
@@ -47,7 +49,8 @@ class _Worker(QObject):
         try:
             report = export_files(self._files, self._out, self._opts,
                                   progress=on_progress,
-                                  is_cancelled=lambda: self._cancel)
+                                  is_cancelled=lambda: self._cancel,
+                                  raw_overrides=self._raw_overrides)
         except Exception as exc:
             report = ExportReport()
             report.items.append(ExportItemResult(Path(""), None, False,
@@ -57,11 +60,13 @@ class _Worker(QObject):
 
 class ExportDialog(QDialog):
     def __init__(self, files: list[Path], parent: QWidget | None = None,
-                 default_dir: Path | None = None) -> None:
+                 default_dir: Path | None = None,
+                 raw_overrides: dict[str, dict] | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("批量导出")
         self.resize(660, 660)
         self._files = [Path(f) for f in files]
+        self._raw_overrides = dict(raw_overrides or {})
         self._thread: QThread | None = None
         self._worker: _Worker | None = None
         self._report: ExportReport | None = None
@@ -394,7 +399,7 @@ class ExportDialog(QDialog):
         self._close_when_done = False
         try:
             self._thread = QThread(self)
-            self._worker = _Worker(self._files, out_dir, opts)
+            self._worker = _Worker(self._files, out_dir, opts, self._raw_overrides)
             self._worker.moveToThread(self._thread)
             self._thread.started.connect(self._worker.run)
             self._worker.progress.connect(self._on_progress)
