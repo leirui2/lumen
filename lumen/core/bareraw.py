@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-"""裸 .raw / 无头二进制：没有自描述头，宽高只能来自描述信息。
+"""裸 .raw / 无头二进制 / 带自描述头的 RAW（IRAW）。
 
-描述来源优先级（首个命中即用）：
-  1. 同名 sidecar：frame0001.raw.json  →  frame.json  →  frame0001.json
-  2. 调用方显式传入 override（UI 的「RAW 参数」对话框 / 测试）
-  3. 自动推断（infer_geometry）：文件名前缀 PE/PP/PF，或已知规格字节数表；
+参数来源优先级（首个命中即用，能确定就直接打开、不弹框）：
+  1. 调用方显式传入 override（UI 对话框确认 / 菜单修改 / 测试）
+  2. 同名 sidecar：frame0001.raw.json  →  frame.json  →  frame0001.json
+  3. 自描述文件头 sniff_iraw()：magic「IRAW」+ 宽高/位深/通道/偏移（须与文件大小吻合）
+  4. 自动推断（infer_geometry）：文件名前缀 PE/PP/PF，或已知规格字节数表；
      只有「推算字节数 == 文件实际大小」才算命中，绝不凭字节数硬拆宽高
-  4. 全都没有 → 抛 RawGeometryRequired，由 UI 弹框向用户询问（仿 ImageJ）
+  5. 全都没有 → 抛 RawGeometryRequired，由 UI 弹框向用户询问（仿 ImageJ）
+（TIFF/DNG 容器魔数的嗅探在 registry.sniff_tiff_kind，会直接走对应的位图 / 相机 RAW 解码器。）
 
 sidecar 格式（全部字段除 width/height 外可省）：
 {
@@ -28,6 +30,7 @@ robust_display() 剔除 0 与占位码后只在有效像元内取 P0.5~P99.5 做
 """
 
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +109,55 @@ def item_size(bit_depth: int) -> int:
     """位深 → 每像素每通道字节数（与 read() 的 dtype 选择一致）。"""
     b = int(bit_depth or 16)
     return 1 if b <= 8 else (2 if b <= 16 else 4)
+
+
+IRAW_MAGIC = b"IRAW"
+IRAW_HEADER_MIN = 32        # magic(4) + 7 × uint32(28)
+
+
+def sniff_iraw(path: str | Path) -> tuple[dict | None, str]:
+    """识别 IRAW 自描述头（有头工业 RAW，无需手动填宽高 / 偏移）。
+
+    布局（小端 uint32）：
+      0x00  magic "IRAW"
+      0x04  version = 1
+      0x08  header_bytes（像素数据偏移，>= 32）
+      0x0C  width
+      0x10  height
+      0x14  bit_depth（8/10/12/14/16/32）
+      0x18  channels（1/3/4）
+      0x1C  byte_order（0=小端，1=大端）
+    只在「字段合法 + header_bytes + 宽×高×通道×字节 == 文件大小」时命中；
+    不吻合视作普通无头文件，继续走 sidecar / 推断 / 弹框。
+    """
+    p = Path(path)
+    try:
+        with open(p, "rb") as f:
+            head = f.read(IRAW_HEADER_MIN)
+        size = p.stat().st_size
+    except OSError:
+        return None, ""
+    if len(head) < IRAW_HEADER_MIN or head[:4] != IRAW_MAGIC:
+        return None, ""
+    try:
+        ver, header_bytes, width, height, bits, channels, bo = struct.unpack_from(
+            "<7I", head, 4)
+    except struct.error:
+        return None, ""
+    if ver != 1 or header_bytes < IRAW_HEADER_MIN or width <= 0 or height <= 0:
+        return None, ""
+    if bits not in (8, 10, 12, 14, 16, 32) or channels not in (1, 3, 4):
+        return None, ""
+    if header_bytes + width * height * channels * item_size(bits) != size:
+        return None, ""
+    cfg = _defaults(width, height)
+    cfg.update({
+        "bit_depth": bits,
+        "channels": channels,
+        "byte_order": "little" if bo == 0 else "big",
+        "header_bytes": header_bytes,
+    })
+    return cfg, f"文件头 {IRAW_MAGIC.decode()} v{ver}"
 
 
 def validate_geometry(cfg: dict, file_size: int) -> tuple[bool, str]:
@@ -253,6 +305,10 @@ def propose_geometry(path: str | Path,
         return cfg, f"描述文件 {sc.name}"
     bad = f"描述文件 {sc.name} 无效已忽略；" if sc is not None else ""
 
+    hcfg, hnote = sniff_iraw(p)
+    if hcfg is not None:
+        return hcfg, f"{bad}{hnote}"
+
     cfg, note = infer_geometry(p)
     if cfg is not None:
         return cfg, f"{bad}自动推断（{note}）"
@@ -276,22 +332,34 @@ class BareRawSource(ImageSource):
         sc = find_sidecar(self.path)
         cfg: dict | None = None
         source_note = ""
-        if sc is not None:
-            try:
-                cfg = json.loads(sc.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise DecoderUnavailable(f"sidecar 解析失败：{sc}\n{exc}") from exc
-            if not isinstance(cfg, dict):
-                raise DecoderUnavailable(f"sidecar 不是 JSON 对象：{sc}")
-            source_note = f"sidecar：{sc.name}"
-            self._sc = sc
-        elif self._override is not None:
+        # 优先级：本次显式 override > sidecar（上次保存的配置）> 自描述文件头 >
+        # 已知规格推断 > 抛 RawGeometryRequired 让 UI 弹框。
+        if self._override is not None:
             cfg = dict(self._override)
             source_note = "打开时手动指定"
+            self._sc = sc
         else:
-            cfg, note = infer_geometry(self.path)
-            if cfg is not None:
-                source_note = "按" + note + "推断"
+            if sc is not None:
+                try:
+                    sc_cfg = json.loads(sc.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise DecoderUnavailable(f"sidecar 解析失败：{sc}\n{exc}") from exc
+                if not isinstance(sc_cfg, dict):
+                    raise DecoderUnavailable(f"sidecar 不是 JSON 对象：{sc}")
+                if (int(sc_cfg.get("width") or 0) > 0
+                        and int(sc_cfg.get("height") or 0) > 0):
+                    cfg = sc_cfg
+                    source_note = f"sidecar：{sc.name}"
+                    self._sc = sc
+            if cfg is None:
+                hcfg, hnote = sniff_iraw(self.path)
+                if hcfg is not None:
+                    cfg = hcfg
+                    source_note = hnote
+            if cfg is None:
+                cfg, note = infer_geometry(self.path)
+                if cfg is not None:
+                    source_note = "按" + note + "推断"
 
         if cfg is None:
             raise RawGeometryRequired(self.path, suggest_geometry(self.path))
@@ -322,8 +390,8 @@ class BareRawSource(ImageSource):
             "Bayer 排列": str(cfg.get("pattern") or "(无)"),
             "数据布局": str(cfg.get("layout") or "interleaved"),
         }
-        if sc is not None:
-            extra["描述文件"] = str(sc)
+        if self._sc is not None:
+            extra["描述文件"] = str(self._sc)
         dt = "uint16" if bits <= 16 else "float32"
         self.meta = ImageMeta(
             path=self.path,
@@ -337,6 +405,10 @@ class BareRawSource(ImageSource):
             size_bytes=self.path.stat().st_size,
             extra=extra,
         )
+
+    def config(self) -> dict:
+        """当前生效的参数（供对话框「RAW 参数…」预填 / 再次修改）。"""
+        return dict(self._cfg)
 
     def read(self, index: int = 0, target_w: int | None = None) -> np.ndarray:
         w, h, ch = self.meta.width, self.meta.height, self._channels

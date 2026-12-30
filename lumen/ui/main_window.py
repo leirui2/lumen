@@ -23,7 +23,7 @@ from ..core.convert import has_transparency, to_qimage
 from ..core.errors import (DecoderUnavailable, LumenError, friendly_error)
 from ..core.frames import FrameWindow, PlaybackState, prefetch_order
 from ..core.measure import compute_measurement
-from ..core.registry import ALL_EXT, BARE_RAW_EXT, open_source
+from ..core.registry import ALL_EXT, open_source
 from ..core.source import ImageSource
 from .file_panel import FilePanel
 from .image_view import ImageView
@@ -241,6 +241,8 @@ class MainWindow(QMainWindow):
                                       "自定义镜像列表等设置")
         self.act_raw_options = self._act("RAW 解码选项…", self._open_raw_options, None,
                                          "相机 RAW 的 demosaic 算法与半尺寸开关")
+        self.act_raw_params = self._act("RAW 参数…", self._open_raw_params, None,
+                                        "查看 / 修改当前裸 RAW 的宽高、位深、字节序与文件头偏移")
 
         # ---- 多帧播放（P0-2）----
         self.act_play = self._act("播放序列", self._toggle_play, "Space",
@@ -351,6 +353,7 @@ class MainWindow(QMainWindow):
         m_tool.addAction(self.act_measure_clear)
         m_tool.addSeparator()
         m_tool.addAction(self.act_raw_options)
+        m_tool.addAction(self.act_raw_params)
         m_help = mb.addMenu("帮助(&H)")
         m_help.addAction(self.act_update)
         m_help.addSeparator()
@@ -979,23 +982,9 @@ class MainWindow(QMainWindow):
         if self._loading:
             return
         self._loading = True
-        # 裸 RAW（.raw/.bin16/.gray16）：每次打开都先弹参数框，展示
-        # 「之前的描述文件」或「自动推断」的参数，由用户二次确认或修改。
-        # 确认后的 cfg 作为本次 override 传下去 —— 显示用的就是对话框里那组值。
-        if raw_override is None and path.suffix.lower() in BARE_RAW_EXT:
-            cfg = self._ask_raw_geometry(path)
-            if cfg is None:
-                self._show_error(
-                    path,
-                    "未确认参数，文件没有打开。\n\n"
-                    "这个 .raw 没有文件头，需要确认宽×高；对话框里会显示"
-                    "自动推断或描述文件里的参数，也可以修改后点「保存参数到 .raw.json」。\n"
-                    "重新打开该文件会再次弹出。",
-                    kind="RAW 参数未确认")
-                self._loading = False
-                return
-            raw_override = cfg
-
+        # 裸 RAW 的参数来源优先级在 BareRawSource 里：override > sidecar >
+        # 自描述文件头（IRAW）> 已知规格推断；能确定尺寸就直接打开（不弹框），
+        # 只有全都没有时才在下面 except RawGeometryRequired 里弹「RAW 参数」框。
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         t0 = time.perf_counter()
         retry = False
@@ -1027,14 +1016,17 @@ class MainWindow(QMainWindow):
             self._update_status()
             self._start_prefetch()
         except RawGeometryRequired as exc:
-            # 兜底：扩展名不在 BARE_RAW_EXT、但解码器判定为裸 RAW 的情形
+            # 未知规格的无头 RAW：弹「RAW 参数」框让用户填 / 确认（仿 ImageJ）
             QApplication.restoreOverrideCursor()
             cfg = self._ask_raw_geometry(path, exc.suggested)
             if cfg is None:
                 self._show_error(
                     path,
                     "未确认参数，文件没有打开。\n\n"
-                    "这个文件是无头 RAW，必须给出宽×高才能显示；重新打开会再次询问。",
+                    "这个 .raw 没有可识别的文件头，也没有同名 .raw.json，"
+                    "且不在已知规格里，软件无法确定它的宽×高。\n"
+                    "重新打开该文件会再次弹出；也可以在对话框里手动填写并点"
+                    "「保存参数到 .raw.json」，以后就不再询问。",
                     kind="RAW 参数未确认")
             else:
                 retry = True
@@ -1052,20 +1044,32 @@ class MainWindow(QMainWindow):
         if retry:
             self._load_file(path, raw_override=retry_override)
 
-    def _ask_raw_geometry(self, path: Path,
-                          suggested: dict | None = None) -> dict | None:
-        """弹「RAW 参数」框：展示来源（描述文件/推断）、可修改与保存 sidecar。
+    def _ask_raw_geometry(self, path: Path, suggested: dict | None = None,
+                          initial: dict | None = None) -> dict | None:
+        """弹「RAW 参数」框：展示来源（文件头/描述文件/推断）、可修改与保存 sidecar。
 
         用户点「确认打开」返回 (width/height/... cfg)；取消/关闭返回 None。
+        ``initial`` 非空时用它预填（菜单「RAW 参数…」修改当前打开参数用）。
         """
         from .raw_dialog import RawGeometryDialog
-        dlg = RawGeometryDialog(path, suggested, self)
+        dlg = RawGeometryDialog(path, suggested, self, initial=initial)
         try:
             if dlg.exec() != RawGeometryDialog.DialogCode.Accepted:
                 return None
             return dlg.values()
         finally:
             dlg.deleteLater()
+
+    def _open_raw_params(self) -> None:
+        """工具 → RAW 参数…：手动查看 / 修改当前裸 RAW 的宽高、位深、偏移。"""
+        if not (isinstance(self._source, BareRawSource) and self._meta is not None):
+            self._notify("当前没有打开裸 RAW 文件（.raw / .bin16 / .gray16）。")
+            return
+        path = self._meta.path
+        cur = self._source.config() if hasattr(self._source, "config") else None
+        cfg = self._ask_raw_geometry(path, None, initial=cur)
+        if cfg is not None:
+            self._load_file(path, raw_override=cfg)
 
     def _apply_array(self, arr, keep_fit: bool = True) -> None:
         self._display_arr = arr

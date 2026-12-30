@@ -31,6 +31,25 @@ def _write_raw(path: Path, w: int, h: int, value: int = 0) -> Path:
     return path
 
 
+def _write_iraw(path: Path, w: int, h: int, value: int = 10000,
+                header_bytes: int = 128, bits: int = 16,
+                channels: int = 1, byte_order: int = 0,
+                version: int = 1) -> Path:
+    """按 IRAW 布局写一个带文件头的 RAW（与 bareraw.sniff_iraw 对齐）。"""
+    import struct
+
+    head = bytearray(header_bytes)
+    head[0:4] = b"IRAW"
+    struct.pack_into("<7I", head, 4, version, header_bytes, w, h,
+                     bits, channels, byte_order)
+    arr = np.full((h, w) if channels == 1 else (h, w, channels),
+                  int(value), dtype="<u2")
+    with open(path, "wb") as f:
+        f.write(head)
+        arr.tofile(f)
+    return path
+
+
 # ---------------------------------------------------------------- 自动推断 ----
 def test_infer_by_prefix_and_by_size(tmp_path):
     # 前缀 PE，字节数吻合 → 按前缀
@@ -107,6 +126,91 @@ def test_propose_geometry_priority(tmp_path):
     cfg, note = propose_geometry(p3)
     assert (cfg["width"], cfg["height"]) == (1000, 1500)
     assert "未识别" in note
+
+
+# ---------------------------------------------------------------- 文件头 ----
+def test_sniff_iraw_header(tmp_path):
+    from lumen.core.bareraw import sniff_iraw
+
+    p = _write_iraw(tmp_path / "hdr.raw", 40, 30, value=10000)
+    cfg, note = sniff_iraw(p)
+    assert cfg is not None
+    assert (cfg["width"], cfg["height"], cfg["bit_depth"], cfg["channels"]) == (40, 30, 16, 1)
+    assert (cfg["byte_order"], cfg["header_bytes"]) == ("little", 128)
+    assert "IRAW" in note
+
+    # 字节数不吻合（截断）→ 不认
+    bad = tmp_path / "trunc.raw"
+    bad.write_bytes(p.read_bytes()[:-2])
+    assert sniff_iraw(bad) == (None, "")
+    # 版本不对 → 不认
+    p2 = _write_iraw(tmp_path / "v2.raw", 40, 30, version=2)
+    assert sniff_iraw(p2) == (None, "")
+    # 头部不足 32 字节
+    p3 = tmp_path / "short.raw"
+    p3.write_bytes(b"IRAW\x01\x00")
+    assert sniff_iraw(p3) == (None, "")
+
+
+def test_open_headered_raw_without_dialog_or_sidecar(tmp_path):
+    p = _write_iraw(tmp_path / "hdr.raw", 40, 30, value=10000)
+    with open_source(p) as src:
+        assert isinstance(src, BareRawSource)
+        assert (src.meta.width, src.meta.height) == (40, 30)
+        assert "文件头 IRAW" in src.meta.extra["尺寸来源"]
+        assert "描述文件" not in src.meta.extra
+        arr = src.read(0)
+        assert arr.shape == (30, 40) and int(arr[0, 0]) == 10000
+        assert src.config()["header_bytes"] == 128
+
+    cfg, note = propose_geometry(p)
+    assert (cfg["width"], cfg["height"]) == (40, 30)
+    assert "文件头 IRAW" in note
+
+
+def test_sidecar_overrides_header_and_override_overrides_all(tmp_path):
+    p = _write_iraw(tmp_path / "hdr.raw", 40, 30, value=10000)
+    # sidecar 写另一组同样字节数的合法拆法 60×20（都是 1200 像素）
+    write_sidecar(p, {"width": 60, "height": 20, "bit_depth": 16, "channels": 1,
+                      "byte_order": "little", "header_bytes": 128})
+    with open_source(p) as src:
+        assert (src.meta.width, src.meta.height) == (60, 20)
+        assert "sidecar" in src.meta.extra["尺寸来源"]
+    # override（本次显式指定）优先级最高
+    with open_source(p, raw_override={"width": 40, "height": 30}) as src2:
+        assert (src2.meta.width, src2.meta.height) == (40, 30)
+        assert src2.meta.extra["尺寸来源"] == "打开时手动指定"
+
+
+def test_tiff_and_dng_sniff_for_raw_suffix(tmp_path):
+    import struct
+
+    from PIL import Image
+
+    from lumen.core.registry import sniff_tiff_kind
+
+    # 普通 16bit TIFF 容器，但后缀叫 .raw → 走 RasterSource（Pillow）
+    p = tmp_path / "tiff_as.raw"
+    arr = np.arange(12 * 16, dtype=np.uint16).reshape(12, 16) + 30000
+    Image.fromarray(arr).save(p, format="TIFF")
+    assert sniff_tiff_kind(p) == "tiff"
+    with open_source(p) as src:
+        assert type(src).__name__ == "RasterSource"
+        assert (src.meta.width, src.meta.height) == (16, 12)
+        assert int(src.read(0)[0, 0]) == 30000
+
+    # 只带 DNGVersion 标签的 TIFF 头 → 识别为 dng（交给 rawpy 解码器）
+    d = tmp_path / "fake_dng.raw"
+    buf = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    buf += struct.pack("<H", 1)
+    buf += struct.pack("<HHI", 50706, 1, 4) + bytes([1, 4, 0, 0])
+    buf += struct.pack("<I", 0)
+    d.write_bytes(bytes(buf))
+    assert sniff_tiff_kind(d) == "dng"
+
+    # 非 TIFF 的无头文件仍走裸 RAW
+    raw = _write_raw(tmp_path / "x.raw", 20, 10)
+    assert sniff_tiff_kind(raw) is None
 
 
 # ---------------------------------------------------------------- 参数校验 ----
@@ -290,23 +394,94 @@ def test_raw_geometry_dialog_prefill_preview_and_save(qapp, tmp_path):
         dlg2.deleteLater()
 
 
+def test_raw_geometry_dialog_initial_mode(qapp, tmp_path):
+    from lumen.ui.raw_dialog import RawGeometryDialog
+
+    p = _write_iraw(tmp_path / "hdr.raw", 40, 30)
+    dlg = RawGeometryDialog(
+        p, None, None,
+        initial={"width": 30, "height": 40, "bit_depth": 16, "channels": 1,
+                 "byte_order": "little", "header_bytes": 128})
+    try:
+        assert "当前打开参数" in dlg.lbl_source.text()
+        v = dlg.values()
+        assert (v["width"], v["height"], v["header_bytes"]) == (30, 40, 128)
+        assert dlg.validation()[0] is True
+    finally:
+        dlg.deleteLater()
+
+
 # ---------------------------------------------------------------- 主窗口 ----
-def test_main_window_asks_before_open_even_when_inferable(app_and_win, tmp_path):
+def test_main_window_inferable_raw_opens_without_dialog(app_and_win, tmp_path):
     win = app_and_win
     p = _write_raw(tmp_path / "auto.raw", 1000, 1500, value=10000)
+
+    def fail(path, suggested=None, initial=None):
+        raise AssertionError("已知规格应直接打开，不应弹 RAW 参数框")
+
+    win._ask_raw_geometry = fail
+    win._load_file(p)
+    assert win._source is not None
+    assert (win._meta.width, win._meta.height) == (1000, 1500)
+    assert win._display_arr is not None and win._display_arr.ndim == 2
+    assert win._raw_override is None
+
+
+def test_main_window_sidecar_raw_opens_without_dialog(app_and_win, tmp_path):
+    win = app_and_win
+    p = _write_raw(tmp_path / "saved.raw", 20, 10, value=10000)
+    write_sidecar(p, {"width": 20, "height": 10, "bit_depth": 16, "channels": 1,
+                      "byte_order": "little", "header_bytes": 0})
+
+    def fail(path, suggested=None, initial=None):
+        raise AssertionError("有 .raw.json 应直接打开，不应弹 RAW 参数框")
+
+    win._ask_raw_geometry = fail
+    win._load_file(p)
+    assert win._source is not None
+    assert (win._meta.width, win._meta.height) == (20, 10)
+    assert "描述文件" in win._meta.extra
+
+
+def test_main_window_headered_raw_opens_without_dialog(app_and_win, tmp_path):
+    win = app_and_win
+    p = _write_iraw(tmp_path / "hdr.raw", 40, 30, value=10000)
+
+    def fail(path, suggested=None, initial=None):
+        raise AssertionError("有 IRAW 文件头应直接打开，不应弹 RAW 参数框")
+
+    win._ask_raw_geometry = fail
+    win._load_file(p)
+    assert win._source is not None
+    assert (win._meta.width, win._meta.height) == (40, 30)
+    assert "文件头 IRAW" in win._meta.extra["尺寸来源"]
+    assert win._raw_override is None
+
+
+def test_main_window_raw_params_menu_reloads_with_initial(app_and_win, tmp_path):
+    win = app_and_win
+    assert hasattr(win, "act_raw_params") and "RAW 参数" in win.act_raw_params.text()
+    p = _write_raw(tmp_path / "mystery.raw", 20, 10, value=10000)
     calls = []
 
-    def fake_ask(path, suggested=None):
-        calls.append((path.name, suggested))
-        return {"width": 1000, "height": 1500, "bit_depth": 16, "channels": 1,
+    def fake_ask(path, suggested=None, initial=None):
+        calls.append(initial)
+        if initial is None:
+            return {"width": 20, "height": 10, "bit_depth": 16, "channels": 1,
+                    "byte_order": "little", "header_bytes": 0}
+        # 第二次（菜单「RAW 参数…」）：改成另一组合法参数 10×20（同样 400 字节）
+        return {"width": 10, "height": 20, "bit_depth": 16, "channels": 1,
                 "byte_order": "little", "header_bytes": 0}
 
     win._ask_raw_geometry = fake_ask
     win._load_file(p)
-    assert calls == [("auto.raw", None)]      # 推断命中也先弹框二次确认
-    assert win._source is not None
-    assert (win._meta.width, win._meta.height) == (1000, 1500)
-    assert win._display_arr is not None and win._display_arr.ndim == 2
+    assert (win._meta.width, win._meta.height) == (20, 10)
+
+    win._open_raw_params()                       # 菜单「RAW 参数…」
+    assert len(calls) == 2 and calls[1] is not None
+    assert (calls[1]["width"], calls[1]["height"]) == (20, 10)   # 用当前参数预填
+    assert (win._meta.width, win._meta.height) == (10, 20)       # 重载生效
+    assert win._raw_override["width"] == 10
 
 
 def test_main_window_asks_and_opens_with_override(app_and_win, tmp_path):

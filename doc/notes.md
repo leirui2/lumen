@@ -896,12 +896,12 @@ auto_normalize 跨度 < 30"，防止以后有人改回全图 min/max。
 `write_sidecar()` 另外调 `cache.drop_file()` 清缩略图缓存（缩略图键同样只有 RAW 自身 stat）。
 锁定测试：`test_override_applies_and_bypasses_meta_cache`、`test_bare_raw_skips_meta_cache`。
 
-### 10.4 ⚪ 校验严格等号；每次打开先确认，保存参数用独立按钮
+### 10.4 ⚪ 校验严格等号；未知规格才弹框，保存参数用独立按钮
 
 `validate_geometry` 只有 `偏移 + 宽×高×通道×字节 == 文件大小` 才允许「确认打开」；尾部多出也
-拒绝（最典型的错误就是宽填错一点，显示会斜纹/切边）。**每次打开裸 RAW 都先弹框**（不再按
-推断悄悄直接开）：预填优先级 描述文件 `load_sidecar` > `infer_geometry` > 候选 > 默认，
-顶部标注「参数来源：描述文件 3.raw.json / 自动推断（…）」。手动修改后点「保存参数到
+拒绝（最典型的错误就是宽填错一点，显示会斜纹/切边）。（2026-12-30 起改为「能确定参数就
+直接打开，只有未知规格才弹框」，见 10.6；对话框预填优先级：描述文件 > 文件头 > 推断 > 候选。）
+顶部标注「参数来源：描述文件 3.raw.json / 文件头 IRAW v1 / 自动推断（…）」。手动修改后点「保存参数到
 3.raw.json」按钮即 `write_sidecar` 物理写盘（校验通过才可点）；「确认打开」本身不写盘。
 主窗口 `_load_file` 把对话框确认的值当 `raw_override` 传下去，保证显示与对话框完全一致
 （不依赖磁盘上可能被改过的 sidecar）。`bit_depth` 填 16：现有 `read()` 对 `bits<16` 且
@@ -920,6 +920,27 @@ CameraRawSource 的 render 本就是 read+auto_normalize，行为不变；BareRa
 锁定测试：`test_export_8bit_png_uses_display_robust_window`、
 `test_export_uses_raw_override_without_sidecar`、`test_main_window_export_passes_current_raw_override`。
 
+### 10.6 🔴 每次打开都弹框太烦；有头 / 有 sidecar / 可推断应直接开（2026-12-30）
+
+上一版为满足"二次确认"把 `_load_file` 写成：`.raw` 后缀一律先弹框 —— 结果连有 `.raw.json`、
+PE/PP/PF 推断、带 `IRAW` 文件头的 RAW 每次打开都要点一次，现场反馈"太麻烦"。改为按优先级解析：
+**override > sidecar > 自描述文件头 > 已知规格推断 > 才弹框**（优先级下沉到 `BareRawSource`，
+`_load_file` 不再按后缀拦截，只在 `except RawGeometryRequired` 时弹框）。同时修掉一个潜伏 bug：
+以前 `BareRawSource` 是 sidecar > override，对话框/菜单改出来的 override 在有 sidecar 时
+会被忽略 —— 现在 override 最高。新增头部嗅探：
+- `sniff_iraw()`：`IRAW` v1 自描述头（magic `IRAW` + 7×uint32：version/header_bytes/width/
+  height/bit_depth/channels/byte_order），32B 起，仅当 `header_bytes + 宽×高×通道×字节 == 文件大小`
+  时命中；测试样本 `_scratch/headered_raw/headered_1300x1800_16bit.raw`；
+- `registry.sniff_tiff_kind()`：`.raw` 先嗅魔数 `II*\0` / `MM\0*`，IFD0 带 `DNGVersion`(50706)
+  的走 `CameraRawSource`（rawpy），普通 TIFF 走 `RasterSource`（Pillow）；
+- `.raw/.bin16/.gray16` 后缀一律绕过 meta 缓存（嗅探/sidecar 变化在缓存键里看不到）。
+菜单新增「工具 → RAW 参数…」（`act_raw_params` → `_open_raw_params`），用当前 `source.config()`
+预填（`RawGeometryDialog(initial=...)`），确认后 `_load_file(path, raw_override=cfg)` 重载；
+未知规格打开时仍弹框（`_ask_raw_geometry` → `RawGeometryDialog`）。
+锁定测试：`test_open_headered_raw_without_dialog_or_sidecar`、`test_tiff_and_dng_sniff_for_raw_suffix`、
+`test_main_window_inferable_raw_opens_without_dialog`、`test_main_window_sidecar_raw_opens_without_dialog`、
+`test_main_window_headered_raw_opens_without_dialog`、`test_main_window_raw_params_menu_reloads_with_initial`。
+
 ---
 
 ## 11. 改动前自查清单
@@ -934,5 +955,5 @@ CameraRawSource 的 render 本就是 read+auto_normalize，行为不变；BareRa
 - [ ] 异常路径：文件不存在 / 损坏 / 被占用 / 缺依赖，四种情况是否都给了可读提示且不崩窗口？
 - [ ] 改了 `_version.py` 的语义吗？CI 注入还成立吗？
 - [ ] 新增依赖：`pyproject.toml`、`lumen.spec` 的 `hiddenimports`、安装包体积三处都要同步。
-- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 48 文件 / 406 通过）。
+- [ ] 跑 `python tools/syntax_check.py && python -m pytest tests\ -q`（应为 48 文件 / 414 通过）。
 - [ ] 这次踩的坑补进本文档了吗？

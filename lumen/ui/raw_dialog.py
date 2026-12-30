@@ -38,7 +38,8 @@ class RawGeometryDialog(QDialog):
     """展示（描述文件 / 自动推断）并确认裸 RAW 的尺寸参数。"""
 
     def __init__(self, path: str | Path, suggested: dict | None = None,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None,
+                 initial: dict | None = None) -> None:
         super().__init__(parent)
         self.path = Path(path)
         try:
@@ -46,6 +47,10 @@ class RawGeometryDialog(QDialog):
         except OSError:
             self._file_size = 0
         base, self.source_note = propose_geometry(self.path, suggested)
+        if initial:
+            merged = dict(SIDECAR_TEMPLATE)
+            merged.update(initial)
+            base, self.source_note = merged, "当前打开参数"
         self._saved_cfg: dict | None = None
         self.saved_path: Path | None = None
 
@@ -56,7 +61,7 @@ class RawGeometryDialog(QDialog):
 
         hint = QLabel(
             f"<b>{self.path.name}</b>　{self._file_size:,} 字节<br>"
-            "无头 RAW 没有文件头，宽×高只能来自描述文件或手动指定"
+            "裸 RAW 的宽×高来自文件头、描述文件或手动指定"
             "（与 ImageJ 的 Import → Raw 相同）。"
             "核对参数后点「确认打开」；不对可直接修改；"
             "想下次沿用，点「保存参数到 .raw.json」。")

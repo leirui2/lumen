@@ -39,6 +39,43 @@ def sniff_dicom(path: Path) -> bool:
     return len(head) >= 8 and head[0] in (0x02, 0x08) and head[1] == 0x00 and head[2:4] in (b"\x00\x00", b"\x01\x00", b"\x02\x00")
 
 
+# DNGVersion 标签号（TIFF IFD0 里出现即视为 DNG 容器）
+_TAG_DNG_VERSION = 50706
+
+
+def sniff_tiff_kind(path: Path) -> str | None:
+    """嗅探 TIFF 魔数（给 .raw 兜底）：返回 "dng" / "tiff" / None。
+
+    `.raw` 是通用后缀，部分设备直接导出 TIFF / DNG 容器但沿用 .raw 名字。
+    这类文件有文件头（II*\\0 / MM\\0*），不需要用户填宽高：
+    - DNG（IFD0 带 DNGVersion）→ 交给相机 RAW 解码器（rawpy）；
+    - 普通 TIFF → 交给位图解码器（Pillow）。
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return None
+    if len(head) < 8:
+        return None
+    if head[:2] == b"II" and head[2:4] in (b"*\x00", b"+\x00"):
+        bigtiff = head[2:4] == b"+\x00"
+    elif head[:2] == b"MM" and head[2:4] in (b"\x00*", b"\x00+"):
+        bigtiff = head[2:4] == b"\x00+"
+    else:
+        return None
+    if bigtiff:
+        return "tiff"
+    try:
+        from .raw import _read_ifd0
+        tags = _read_ifd0(path)
+        if _TAG_DNG_VERSION in tags:
+            return "dng"
+    except Exception:
+        pass
+    return "tiff"
+
+
 def is_supported(path: str | Path) -> bool:
     p = Path(path)
     ext = p.suffix.lower()
@@ -75,12 +112,20 @@ def open_source(path: str | Path, *, force: str | None = None,
         elif ext in CAMERA_RAW_EXT:
             kind = "raw"
         elif ext in BARE_RAW_EXT:
-            kind = "bareraw"
+            tkind = sniff_tiff_kind(p)
+            if tkind == "dng":
+                kind = "raw"        # TIFF/DNG 容器：rawpy 解码
+            elif tkind == "tiff":
+                kind = "raster"     # 普通 TIFF 容器：Pillow 解码
+            else:
+                kind = "bareraw"
         else:
             kind = "raster"
 
     # ---- 元数据缓存 ----
-    use_cache = bool(use_cache) and kind != "bareraw"
+    # 裸 RAW 与 .raw/.bin16/.gray16 后缀一律绕过缓存：它们的解析结果取决于
+    # sidecar / override / 文件头嗅探，而缓存键只有文件自身的 mtime+size。
+    use_cache = bool(use_cache) and kind != "bareraw" and ext not in BARE_RAW_EXT
     cached = None
     if use_cache:
         try:
